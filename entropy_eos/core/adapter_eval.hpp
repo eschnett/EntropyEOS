@@ -710,17 +710,20 @@ struct ExtSpec {
 // log space after the u-tail and into it again for the x-tail; the extra
 // exp/log pair costs one round-off there and keeps the two operators
 // independent).
-EEOS_HOST_DEVICE inline BsplineEval3 aeval_extended(const BsplineView3 &field, real x, real u, real y,
-                                                      const ExtSpec &spec) {
+// 2.0.0: the tail half of aeval_extended(), applied to a seam sample `b`
+// already taken at (x, u) clamped to the physical box. hx, hu are the blend
+// widths (the field's grid spacings). Split out so that the free-energy view
+// (core/free_energy_eval.hpp) can feed it seam samples DERIVED from its one
+// fitted field; aeval_extended() is exactly "sample at the seam, then this".
+EEOS_HOST_DEVICE inline BsplineEval3 aeval_extend_from_seam(BsplineEval3 b, real hx, real hu, real x, real u,
+                                                             const ExtSpec &spec) {
   const bool u_below = u < spec.u_lo;
   const bool u_above = u > spec.u_hi;
   const bool x_below = x < spec.x_lo;
   const bool x_above = x > spec.x_hi;
-
-  const real u_seam = u_below ? spec.u_lo : (u_above ? spec.u_hi : u);
-  const real x_seam = x_below ? spec.x_lo : (x_above ? spec.x_hi : x);
-
-  BsplineEval3 b = bspline_eval3(field, x_seam, u_seam, y);
+  struct {
+    real hx, hu;
+  } field{hx, hu};
 
   if (u_below || u_above) {
     const real seam = u_below ? spec.u_lo : spec.u_hi;
@@ -765,6 +768,18 @@ EEOS_HOST_DEVICE inline BsplineEval3 aeval_extended(const BsplineView3 &field, r
   return b;
 }
 
+EEOS_HOST_DEVICE inline BsplineEval3 aeval_extended(const BsplineView3 &field, real x, real u, real y,
+                                                      const ExtSpec &spec) {
+  const bool u_below = u < spec.u_lo;
+  const bool u_above = u > spec.u_hi;
+  const bool x_below = x < spec.x_lo;
+  const bool x_above = x > spec.x_hi;
+  if (!(u_below || u_above || x_below || x_above)) return bspline_eval3(field, x, u, y);
+  const real u_seam = u_below ? spec.u_lo : (u_above ? spec.u_hi : u);
+  const real x_seam = x_below ? spec.x_lo : (x_above ? spec.x_hi : x);
+  return aeval_extend_from_seam(bspline_eval3(field, x_seam, u_seam, y), field.hx, field.hu, x, u, spec);
+}
+
 // M3g: sigma's u-HIGH log-space asymptotic (phase-2) growth rate
 // alpha = dln(sigma)/du -- exactly the slope the log tail continues with,
 // and the quantity L's causal clamp is measured against
@@ -780,14 +795,19 @@ struct SigmaUHigh {
   real g_xx;
 };
 
-EEOS_HOST_DEVICE inline SigmaUHigh aeval_sigma_u_high(const BsplineView3 &sigma, real x_seam, real u_hi,
-                                                      real y, real m_floor) {
-  const BsplineEval3 b = bspline_eval3(sigma, x_seam, u_hi, y);
+// The same from sigma's seam sample `b` at (x_seam, u_hi, y), with hu the
+// u spacing (2.0.0: shared with the free-energy view's derived sigma).
+EEOS_HOST_DEVICE inline SigmaUHigh aeval_sigma_u_high_from(const BsplineEval3 &b, real hu, real m_floor) {
   if (!(b.f > real(0))) return SigmaUHigh{real(0), real(0), real(0), real(0)};
   const BsplineEval3 g = aeval_log_sample(b);
   const real m_floor_g = m_floor > real(0) ? m_floor / b.f : real(0);
-  const Track1D t = aeval_floor_slope(Track1D{g.f, g.fu, g.fuu}, real(1), sigma.hu, m_floor_g);
-  return SigmaUHigh{aeval_phase2_slope(t, real(1), sigma.hu), g.fxu, g.fx, g.fxx};
+  const Track1D t = aeval_floor_slope(Track1D{g.f, g.fu, g.fuu}, real(1), hu, m_floor_g);
+  return SigmaUHigh{aeval_phase2_slope(t, real(1), hu), g.fxu, g.fx, g.fxx};
+}
+
+EEOS_HOST_DEVICE inline SigmaUHigh aeval_sigma_u_high(const BsplineView3 &sigma, real x_seam, real u_hi,
+                                                      real y, real m_floor) {
+  return aeval_sigma_u_high_from(bspline_eval3(sigma, x_seam, u_hi, y), sigma.hu, m_floor);
 }
 
 EEOS_HOST_DEVICE inline real aeval_sigma_u_high_alpha(const BsplineView3 &sigma, real x_seam, real u_hi,
@@ -795,7 +815,286 @@ EEOS_HOST_DEVICE inline real aeval_sigma_u_high_alpha(const BsplineView3 &sigma,
   return aeval_sigma_u_high(sigma, x_seam, u_hi, y, m_floor).alpha;
 }
 
+// === 2.0.0 TEMPERATURE SOLVE (ported from EntropyEOS.jl 2.x) ===============
+//
+// The safeguarded Newton/bisection T-solve, written once for every field it
+// inverts (the entropy sigma, the energy L for entropy_from_energy(), and
+// the free-energy view's derived entropy). `Sampler` is any functor with an
+// EEOS_HOST_DEVICE `SolveFU operator()(real u) const` returning the field
+// and its u-derivative; the field must be increasing in u (the u-tails'
+// slope floors guarantee it on the extended bracket).
+
+// Residual and step tolerances of the T-solve (unchanged since M2b).
+constexpr real kTSolveResidualTol = real(1e-12);
+constexpr real kTSolveStepTol = real(1e-13);
+
+struct SolveFU {
+  real f, fu;
+};
+
+struct USolve {
+  real u;
+  int iters;
+  bool converged;
+  real f_lo, f_hi; // the field at the bracket ends; NaN where a lazy solve did not sample them
+};
+
+// Solve f(u) = target on [lo, hi] (CODE.md "M5a"; EntropyEOS.jl's solve_u).
+//
+// With need_ends = true, or without a warm start (u_guess NaN), both ends are
+// sampled first, a target beyond an end returns that end with 0 iterations,
+// and a cold start begins at the ends' secant. With need_ends = false and a
+// warm start, an end is sampled only the first time an iterate heads for it
+// while that side of the bracket is still the original end (a Newton step
+// reaching it, or a slope allowing none); the target is then tested against
+// it as the early return would. Inside the window the iterates are the eager
+// solve's, bit for bit; a target beyond an end returns that end after the
+// iterations it took.
+//
+// When the residual test passes, the Newton step it implies is still taken
+// if it stays inside the bracket: the test admits an entropy error of
+// 1e-12*|s|, which a warm start already inside it would otherwise keep, so
+// the caller's outer residual would depend on the warm start.
+template <class Sampler>
+EEOS_HOST_DEVICE inline USolve solve_u(const Sampler &smp, real target, real lo, real hi, real u_guess,
+                                       int max_iter, bool need_ends) {
+  const real lo0 = lo, hi0 = hi;
+  const real nan = nan_real();
+  real f_lo = nan, f_hi = nan;
+  const bool lazy = !(need_ends || aeval_is_nan(u_guess));
+  bool lo_open = lazy, hi_open = lazy;
+  if (!lazy) {
+    f_lo = smp(lo).f;
+    f_hi = smp(hi).f;
+    if (target <= f_lo) return USolve{lo, 0, true, f_lo, f_hi};
+    if (target >= f_hi) return USolve{hi, 0, true, f_lo, f_hi};
+  }
+
+  real uu;
+  if (!aeval_is_nan(u_guess)) {
+    uu = aeval_clamp(u_guess, lo, hi);
+  } else {
+    uu = aeval_clamp(lo + (hi - lo) * (target - f_lo) / (f_hi - f_lo), lo, hi);
+  }
+
+  const real f_scale = std::fabs(target) > real(1) ? std::fabs(target) : real(1);
+  int iters = 0;
+  bool converged = false;
+  while (iters < max_iter) {
+    ++iters;
+    const SolveFU e = smp(uu);
+    const real g = e.f - target;
+    if (g < real(0)) {
+      lo = uu;
+    } else {
+      hi = uu;
+    }
+
+    // NaN where the slope allows no step, which no comparison accepts.
+    const real u_try = e.fu > real(0) ? uu - g / e.fu : nan;
+    const bool step_inside = (lo < u_try) && (u_try < hi);
+    if (std::fabs(g) <= kTSolveResidualTol * f_scale) {
+      if (step_inside) uu = u_try;
+      converged = true;
+    }
+
+    if (g > real(0) && lo_open && lo == lo0 && !(u_try > lo0)) {
+      lo_open = false;
+      f_lo = uu == lo0 ? e.f : smp(lo0).f;
+      if (target <= f_lo) return USolve{lo0, iters, true, f_lo, f_hi};
+    } else if (g < real(0) && hi_open && hi == hi0 && !(u_try < hi0)) {
+      hi_open = false;
+      f_hi = uu == hi0 ? e.f : smp(hi0).f;
+      if (target >= f_hi) return USolve{hi0, iters, true, f_lo, f_hi};
+    }
+    if (converged) break;
+
+    const real u_next = step_inside ? u_try : real(0.5) * (lo + hi);
+    const real du = u_next - uu;
+    uu = u_next;
+    const real u_scale = std::fabs(uu) > real(1) ? std::fabs(uu) : real(1);
+    if (std::fabs(du) <= kTSolveStepTol * u_scale) {
+      converged = true;
+      break;
+    }
+  }
+  return USolve{uu, iters, converged, f_lo, f_hi};
+}
+
+// The extended entropy field as a solve_u() sampler.
+struct ExtendedFieldSampler {
+  const BsplineView3 *field;
+  real x, y;
+  ExtSpec spec;
+  EEOS_HOST_DEVICE SolveFU operator()(real u) const {
+    const BsplineEval3 e = aeval_extended(*field, x, u, y, spec);
+    return SolveFU{e.f, e.fu};
+  }
+};
+
+// --- WP1: the pencil (HANDOFF-EntropyEOS-cpp.md WP1, section 8) ------------
+//
+// x and y do not change during a T-solve, so contracting a field's
+// coefficients over them once leaves a 1-D cubic B-spline along u. Six rows
+// j0-1 .. j0+4 cover the three u-cells j0-1, j0, j0+1; an iterate then costs
+// four coefficients instead of a 64-coefficient 3-D sample. Used only inside
+// the physical box, where the extended field is the plain spline.
+struct Pencil {
+  real p[6];
+  int j0;
+  real u0, hu;
+  real u_min, u_max; // the three cells' extent
+};
+
+EEOS_HOST_DEVICE inline Pencil pencil_make(const BsplineView3 &v, real x, real y, real u_start) {
+  const BsplineCell cx = bspline_cell(x, v.x0, v.hx, v.nx);
+  const BsplineCell cy = bspline_cell(y, v.y0, v.hy, v.ny);
+  const Basis4 Bx = bspline_basis(cx.t);
+  const Basis4 By = bspline_basis(cy.t);
+  const real bx[4] = {Bx.b0, Bx.b1, Bx.b2, Bx.b3};
+  const real by[4] = {By.b0, By.b1, By.b2, By.b3};
+  Pencil pc;
+  pc.j0 = bspline_clamp_int(bspline_cell(u_start, v.u0, v.hu, v.nu).i, 1, v.nu - 3);
+  pc.u0 = v.u0;
+  pc.hu = v.hu;
+  pc.u_min = v.u0 + static_cast<real>(pc.j0 - 1) * v.hu;
+  pc.u_max = v.u0 + static_cast<real>(pc.j0 + 2) * v.hu;
+  const int nxp2 = v.nx + 2;
+  const int nup2 = v.nu + 2;
+  for (int m = 0; m < 6; ++m) {
+    const int iu = pc.j0 - 1 + m;
+    real acc = real(0);
+    for (int r = 0; r < 4; ++r) {
+      const int base = nxp2 * (iu + nup2 * (cy.i + r));
+      real sx = real(0);
+      for (int q = 0; q < 4; ++q) sx += bx[q] * v.c[base + cx.i + q];
+      acc += by[r] * sx;
+    }
+    pc.p[m] = acc;
+  }
+  return pc;
+}
+
+// Value, first and second u-derivative of the pencil at u, which must lie in
+// [u_min, u_max] (the caller checks).
+EEOS_HOST_DEVICE inline Track1D pencil_eval(const Pencil &pc, real u) {
+  const real xi = (u - pc.u0) / pc.hu;
+  const int j = bspline_clamp_int(static_cast<int>(std::floor(xi)), pc.j0 - 1, pc.j0 + 1);
+  const real t = xi - static_cast<real>(j);
+  const int k = j - (pc.j0 - 1);
+  const Basis4 b = bspline_basis(t);
+  const Basis4 d = bspline_dbasis(t);
+  const Basis4 h = bspline_d2basis(t);
+  const real *q = pc.p + k;
+  const real inv_h = real(1) / pc.hu;
+  return Track1D{b.b0 * q[0] + b.b1 * q[1] + b.b2 * q[2] + b.b3 * q[3],
+                 (d.b0 * q[0] + d.b1 * q[1] + d.b2 * q[2] + d.b3 * q[3]) * inv_h,
+                 (h.b0 * q[0] + h.b1 * q[1] + h.b2 * q[2] + h.b3 * q[3]) * (inv_h * inv_h)};
+}
+
+// The pencil's entropy as a function of the pencil's field: identity for
+// the two-field adapter's sigma.
+struct PencilIdentity {
+  EEOS_HOST_DEVICE SolveFU operator()(const Track1D &t, real /*u*/) const { return SolveFU{t.f0, t.f1}; }
+};
+
+constexpr int kPencilMaxIter = 20;
+
+// Newton for f(u) = target on the pencil from u_start (study/local_solve.jl's
+// solve_pencil). Returns false when an iterate leaves the three cells or
+// meets a non-positive slope; the caller then runs solve_u() unchanged.
+template <class Map>
+EEOS_HOST_DEVICE inline bool pencil_solve(const Pencil &pc, const Map &map, real target, real u_start,
+                                          real &u_out, int &iters_out) {
+  const real f_scale = std::fabs(target) > real(1) ? std::fabs(target) : real(1);
+  real u = aeval_clamp(u_start, pc.u_min, pc.u_max);
+  for (int it = 1; it <= kPencilMaxIter; ++it) {
+    const SolveFU e = map(pencil_eval(pc, u), u);
+    if (!(e.fu > real(0))) return false;
+    const real g = e.f - target;
+    const real u_new = u - g / e.fu;
+    if (!(u_new >= pc.u_min && u_new <= pc.u_max)) return false;
+    if (std::fabs(g) <= kTSolveResidualTol * f_scale) {
+      u_out = u_new;
+      iters_out = it;
+      return true;
+    }
+    const real du = u_new - u;
+    u = u_new;
+    const real u_scale = std::fabs(u) > real(1) ? std::fabs(u) : real(1);
+    if (std::fabs(du) <= kTSolveStepTol * u_scale) {
+      u_out = u;
+      iters_out = it;
+      return true;
+    }
+  }
+  return false;
+}
+
 } // namespace detail
+
+// --- 2.0.0: the temperature seed (ported from EntropyEOS.jl 2.6.0) ---------
+//
+// A predictor of a cold T-solve's root: u = log10(T/MeV) as a cubic B-spline
+// on (x, eta, y), eta = (asinh(s/s0) - a)/(b - a) placing the entropy in its
+// column's physical window, with a(x,y), b(x,y) = asinh(sigma(x,u_lo|u_hi,y)/s0)
+// two 2-D cubic B-splines on the same (x, y) grid. Built at about half the
+// table's resolution from the seedless view's own cold solve
+// (host/adapter_build.cpp). Only a starting point: the safeguarded solve
+// still finds the root. An empty seed (u.nx < 4 or a null pointer) predicts
+// nothing (NaN).
+struct SeedView {
+  BsplineView3 u; // axes x, eta in [0,1], y
+  const real *ab; // dims (u.nx+2, 2, u.ny+2), ix fastest: plane 0 = a, plane 1 = b
+  real s0;
+};
+
+EEOS_HOST_DEVICE inline SeedView empty_seed_view() {
+  return SeedView{BsplineView3{nullptr, 0, 0, 0, real(0), real(1), real(0), real(1), real(0), real(1)},
+                  nullptr, real(1)};
+}
+
+// The seed's u at (x, y, s), NaN for an empty seed or a non-finite eta.
+// Outside the box the seed predicts from its nearest point: x and y are
+// clamped to its grid, eta to [0, 1].
+EEOS_HOST_DEVICE inline real seed_u(const SeedView &sd, real x, real y, real s) {
+  const BsplineView3 &g = sd.u;
+  if (g.c == nullptr || sd.ab == nullptr || g.nx < 4 || g.nu < 4 || g.ny < 4) return nan_real();
+  x = detail::aeval_clamp(x, g.x0, g.x0 + static_cast<real>(g.nx - 1) * g.hx);
+  y = detail::aeval_clamp(y, g.y0, g.y0 + static_cast<real>(g.ny - 1) * g.hy);
+  const detail::BsplineCell cx = detail::bspline_cell(x, g.x0, g.hx, g.nx);
+  const detail::BsplineCell cy = detail::bspline_cell(y, g.y0, g.hy, g.ny);
+  const detail::Basis4 Bx = detail::bspline_basis(cx.t);
+  const detail::Basis4 By = detail::bspline_basis(cy.t);
+  const real bx[4] = {Bx.b0, Bx.b1, Bx.b2, Bx.b3};
+  const real by[4] = {By.b0, By.b1, By.b2, By.b3};
+  const int nxp2 = g.nx + 2;
+  real a = real(0), b = real(0);
+  for (int r = 0; r < 4; ++r) {
+    for (int p = 0; p < 4; ++p) {
+      const real w = bx[p] * by[r];
+      a += w * sd.ab[(cx.i + p) + nxp2 * (0 + 2 * (cy.i + r))];
+      b += w * sd.ab[(cx.i + p) + nxp2 * (1 + 2 * (cy.i + r))];
+    }
+  }
+  real eta = (std::asinh(s / sd.s0) - a) / (b - a);
+  if (detail::aeval_is_nan(eta)) return eta;
+  eta = detail::aeval_clamp(eta, real(0), real(1));
+  const detail::BsplineCell ce = detail::bspline_cell(eta, real(0), g.hu, g.nu);
+  const detail::Basis4 Be = detail::bspline_basis(ce.t);
+  const real be[4] = {Be.b0, Be.b1, Be.b2, Be.b3};
+  const int nup2 = g.nu + 2;
+  real u = real(0);
+  for (int r = 0; r < 4; ++r) {
+    for (int q = 0; q < 4; ++q) {
+      const int base = nxp2 * ((ce.i + q) + nup2 * (cy.i + r));
+      real sx = real(0);
+      for (int p = 0; p < 4; ++p) sx += bx[p] * g.c[base + cx.i + p];
+      u += be[q] * by[r] * sx;
+    }
+  }
+  return u;
+}
 
 // M3g audit hook: everything the u-HIGH causal slope clamp is built from at
 // one seam point, so host/adapter_audit.cpp's extension-band map can report
@@ -849,7 +1148,60 @@ struct EntropyEOSView {
 
   int max_iter; // T-solve iteration cap (default 50, set at build)
 
+  // 2.0.0 (CODE.md "M5a"; ported from EntropyEOS.jl 2.x):
+  SeedView seed;      // cold-start predictor of the T-solve's root (empty: none)
+  real s_width_min;   // lower bound on srange_extended()'s width over the extended box (0: unknown)
+  int use_pencil;     // WP1: run the T-solve on a 1-D pencil inside the box (0: the 1.x path)
+  unsigned long long fingerprint; // identity of the raw table the view was built from (0: unknown)
+
+  // U(rho*, s, Ye) and its derivatives. u_guess is a warm start in
+  // u = log10(T/MeV), or NaN for a cold start (then the seed supplies one
+  // where it can). A warm start samples the T bracket's ends only when the
+  // solve needs them (EntropyEOS.jl's EOS-14).
   EEOS_HOST_DEVICE EOSPoint evaluate(real rho_star, real s, real ye, real u_guess) const;
+
+  // evaluate(), also returning the extended entropy window at this point
+  // (srange_extended()'s values, sampled by the eager solve anyway).
+  EEOS_HOST_DEVICE EOSPoint evaluate_windowed(real rho_star, real s, real ye, real u_guess,
+                                              SRange &window) const;
+
+  // The shared body of the two above: with need_window false, `window` may
+  // come back holding NaNs.
+  EEOS_HOST_DEVICE EOSPoint evaluate_solved(real rho_star, real s, real ye, real u_guess, bool need_window,
+                                            SRange &window) const;
+
+  // Inverts the energy instead of the entropy: the state at (rho*, Ye) whose
+  // U equals `U`, by one T-solve on L, with its entropy in s_out. Used by
+  // con2prim's cold seed (EntropyEOS.jl 2.1.0). An energy below the extended
+  // bracket returns its cold end.
+  // n_iter does not apply (the solve is capped like evaluate()'s); it is
+  // the generic interface's iteration cap (detail::entropy_from_energy_generic).
+  EEOS_HOST_DEVICE EOSPoint entropy_from_energy(real rho_star, real ye, real U, real u_guess, int n_iter,
+                                                real &s_out) const;
+
+  // A lower bound on the width of the extended entropy window anywhere in
+  // the extended box (0 if unknown); con2prim's Newton skips sampling the
+  // window for a step shorter than a quarter of it.
+  EEOS_HOST_DEVICE real s_width_bound() const { return s_width_min; }
+
+  // The generic EOS interface (con2prim.hpp, state_policy.hpp).
+  EEOS_HOST_DEVICE real kappa_value() const { return kappa; }
+  EEOS_HOST_DEVICE real logrho_lo() const { return x_lo; }
+  EEOS_HOST_DEVICE real logrho_hi() const { return x_hi; }
+  EEOS_HOST_DEVICE real ye_lo() const { return y_lo; }
+  EEOS_HOST_DEVICE real ye_hi() const { return y_hi; }
+
+  // 2.0.0, for the audits that serve both representations: the fitted grid,
+  // and the extended entropy with its u-derivative.
+  EEOS_HOST_DEVICE const BsplineView3 &grid() const { return sigma; }
+  EEOS_HOST_DEVICE detail::SolveFU sigma_fu(real x, real u, real y) const {
+    const BsplineEval3 e = detail::aeval_extended(sigma, x, u, y, sigma_ext_spec());
+    return detail::SolveFU{e.f, e.fu};
+  }
+
+  // Where an evaluation at (rho*, Ye) samples: x = log10(rho*) placed in the
+  // extended box and Ye clamped, with the flags that placing them sets.
+  EEOS_HOST_DEVICE unsigned locate(real rho_star, real ye, real &x_use, real &y) const;
 
   // The per-field extension parameters aeval_extended() takes (M3g; see
   // detail::ExtSpec). `b_cap` for L comes from u_high_b_cap() below, and is
@@ -989,148 +1341,17 @@ EEOS_HOST_DEVICE inline UHighTailInfo EntropyEOSView::u_high_tail_info(real rho_
   return info;
 }
 
-EEOS_HOST_DEVICE inline EOSPoint EntropyEOSView::evaluate(real rho_star, real s, real ye,
-                                                           real u_guess) const {
-  unsigned flags = 0u;
+namespace detail {
 
-  // --- 1-2: clamp Ye; locate rho* against the physical/extended box
-  // (S3 steps 1-2 / S7, M2d-2) ----------------------------------------------
-  const real x = std::log10(rho_star);
-  real x_use; // the x actually evaluated at: x itself if in range, softly
-              // extended (still tailed, not clamped) up to x_ext_lo/hi,
-              // hard-clamped only beyond that.
-  if (x < x_lo) {
-    flags |= flag_ext_rho_low;
-    x_use = x < x_ext_lo ? x_ext_lo : x;
-  } else if (x > x_hi) {
-    flags |= flag_oob_rho_high;
-    x_use = x > x_ext_hi ? x_ext_hi : x;
-  } else {
-    x_use = x;
-  }
-
-  real y = ye;
-  if (y < y_lo) {
-    y = y_lo;
-    flags |= flag_clamp_ye;
-  } else if (y > y_hi) {
-    y = y_hi;
-    flags |= flag_clamp_ye;
-  }
-
-  // --- 3: T-solve, sigma_ext(x_use,u,y) = s for u, on the EXTENDED u
-  // bracket (M2d-2). sigma_ext is monotone in u by the u-tail's slope-floor
-  // guard, so the bracket is globally invertible exactly as the physical
-  // sigma was before; the safeguarded Newton/bisection loop itself is
-  // unchanged apart from its bracket and its point evaluator (S3 point 2's
-  // safeguard still applies verbatim). -------------------------------------
-  const detail::ExtSpec sig_spec = sigma_ext_spec();
-  const BsplineEval3 sig_lo = detail::aeval_extended(sigma, x_use, u_ext_lo, y, sig_spec);
-  const BsplineEval3 sig_hi = detail::aeval_extended(sigma, x_use, u_ext_hi, y, sig_spec);
-
-  real u;
-  int iters = 0;
-  if (s <= sig_lo.f) {
-    // Below even the extended bracket: hard clamp to the extended edge,
-    // still flagged (S7: "the extension makes this genuinely rare").
-    u = u_ext_lo;
-  } else if (s >= sig_hi.f) {
-    u = u_ext_hi;
-  } else {
-    real lo = u_ext_lo, hi = u_ext_hi;
-
-    real u0;
-    if (!detail::aeval_is_nan(u_guess)) {
-      u0 = detail::aeval_clamp(u_guess, u_ext_lo, u_ext_hi);
-    } else {
-      // Secant estimate from the endpoint values -- better than a plain
-      // midpoint start (S3 point 2).
-      u0 = lo + (hi - lo) * (s - sig_lo.f) / (sig_hi.f - sig_lo.f);
-      u0 = detail::aeval_clamp(u0, lo, hi);
-    }
-
-    const real s_scale = std::fabs(s) > real(1) ? std::fabs(s) : real(1);
-    real uu = u0;
-    bool converged = false;
-
-    while (iters < max_iter) {
-      ++iters;
-      const BsplineEval3 e = detail::aeval_extended(sigma, x_use, uu, y, sig_spec);
-      const real g = e.f - s;
-
-      // Maintain the bracket by sign (sigma_ext strictly increasing in u).
-      if (g < real(0)) {
-        lo = uu;
-      } else {
-        hi = uu;
-      }
-
-      if (std::fabs(g) <= real(1e-12) * s_scale) {
-        converged = true;
-        break;
-      }
-
-      // Newton step, accepted only if it stays inside the bracket and
-      // sigma_ext_u > 0 at the iterate; bisect otherwise (S3 point 2's
-      // safeguard).
-      real u_next;
-      bool newton_ok = false;
-      if (e.fu > real(0)) {
-        u_next = uu - g / e.fu;
-        newton_ok = (u_next > lo) && (u_next < hi);
-      }
-      if (!newton_ok) {
-        u_next = real(0.5) * (lo + hi);
-      }
-
-      const real du = u_next - uu;
-      uu = u_next;
-
-      const real u_scale = std::fabs(uu) > real(1) ? std::fabs(uu) : real(1);
-      if (std::fabs(du) <= real(1e-13) * u_scale) {
-        converged = true;
-        break;
-      }
-    }
-
-    if (!converged) {
-      flags |= flag_maxiter;
-    }
-    u = uu;
-  }
-
-  // M2d-2: flag_ext_s_low/high are set by comparing the SOLVED u against
-  // the physical box, not by pre-clamping s (module header / EOSPoint's
-  // doc comment).
-  if (u < u_lo) {
-    flags |= flag_ext_s_low;
-  } else if (u > u_hi) {
-    flags |= flag_ext_s_high;
-  }
-
-  // --- 4-6: chain rule and derived quantities at the located point -------
-  return eval_at(x_use, u, y, flags, iters);
-}
-
-EEOS_HOST_DEVICE inline EOSPoint EntropyEOSView::eval_at(real x_use, real u, real y, unsigned flags,
-                                                          int iters) const {
-  // --- 4: spline evaluations at the located point (extended) -------------
-  const BsplineEval3 sig = detail::aeval_extended(sigma, x_use, u, y, sigma_ext_spec());
-  // M3g: above the u_hi seam, L's tail slope is held to the causal bound
-  // b <= (1 + cs2_ext_cap)*alpha, alpha being sigma's own log-tail growth
-  // rate at the same seam (one extra sigma sample, on this path only); M3k:
-  // the same sample's g_xu locks L's secondary track to the drift-free ratio.
-  detail::SigmaUHigh sh{real(0), real(0), real(0), real(0)};
-  if (u > u_hi) {
-    sh = detail::aeval_sigma_u_high(sigma, detail::aeval_clamp(x_use, x_lo, x_hi), u_hi, y,
-                                     ext_slope_floor_sigma);
-  }
-  const real b_cap = sh.alpha > real(0) ? (real(1) + cs2_ext_cap) * sh.alpha : real(0);
-  const BsplineEval3 Lv =
-      detail::aeval_extended(L, x_use, u, y, L_ext_spec(b_cap, sh));
-
+// The two-field chain rule (eos-adapter-F-to-U.md S3.1; evaluate()'s steps
+// 5-6) at a located point, from the extended sigma and L samples there.
+// 2.0.0: a free function so that the free-energy view's domain extensions,
+// which derive sigma and L from their one field, use the same arithmetic.
+EEOS_HOST_DEVICE inline EOSPoint two_field_point(const BsplineEval3 &sig, const BsplineEval3 &Lv, real x_use, real u,
+                                                 real kappa, real shift_hat, real conv_t, real inv_c2, unsigned flags,
+                                                 int iters) {
   // --- 5: chain rule -------------------------------------------------------
-  const real lambda = detail::kLn10;
+  const real lambda = kLn10;
   const real rho_eff = std::pow(real(10), x_use); // rho* at the (possibly extended) solved point
   const real That_t = conv_t * std::pow(real(10), u);
 
@@ -1215,6 +1436,146 @@ EEOS_HOST_DEVICE inline EOSPoint EntropyEOSView::eval_at(real x_use, real u, rea
   pt.iters = iters;
   pt.flags = flags;
   return pt;
+}
+
+} // namespace detail
+
+EEOS_HOST_DEVICE inline unsigned EntropyEOSView::locate(real rho_star, real ye, real &x_use,
+                                                       real &y) const {
+  unsigned flags = 0u;
+  // x_use is x itself if in range, softly extended (still tailed, not
+  // clamped) up to x_ext_lo/hi, hard-clamped only beyond that (S3 steps
+  // 1-2 / S7, M2d-2).
+  const real x = std::log10(rho_star);
+  if (x < x_lo) {
+    flags |= flag_ext_rho_low;
+    x_use = x < x_ext_lo ? x_ext_lo : x;
+  } else if (x > x_hi) {
+    flags |= flag_oob_rho_high;
+    x_use = x > x_ext_hi ? x_ext_hi : x;
+  } else {
+    x_use = x;
+  }
+  y = ye;
+  if (y < y_lo) {
+    y = y_lo;
+    flags |= flag_clamp_ye;
+  } else if (y > y_hi) {
+    y = y_hi;
+    flags |= flag_clamp_ye;
+  }
+  return flags;
+}
+
+namespace detail {
+// What the T-solve's result adds to the flags. M2d-2: flag_ext_s_low/high
+// are set by comparing the SOLVED u against the physical box, not by
+// pre-clamping s (EOSPoint's doc comment).
+EEOS_HOST_DEVICE inline unsigned aeval_landing_flags(real u, real u_lo, real u_hi, unsigned flags,
+                                                     bool converged) {
+  if (!converged) flags |= flag_maxiter;
+  if (u < u_lo) {
+    flags |= flag_ext_s_low;
+  } else if (u > u_hi) {
+    flags |= flag_ext_s_high;
+  }
+  return flags;
+}
+} // namespace detail
+
+EEOS_HOST_DEVICE inline EOSPoint EntropyEOSView::evaluate(real rho_star, real s, real ye,
+                                                           real u_guess) const {
+  SRange window;
+  return evaluate_solved(rho_star, s, ye, u_guess, false, window);
+}
+
+EEOS_HOST_DEVICE inline EOSPoint EntropyEOSView::evaluate_windowed(real rho_star, real s, real ye,
+                                                                    real u_guess, SRange &window) const {
+  return evaluate_solved(rho_star, s, ye, u_guess, true, window);
+}
+
+EEOS_HOST_DEVICE inline EOSPoint EntropyEOSView::evaluate_solved(real rho_star, real s, real ye,
+                                                                  real u_guess, bool need_window,
+                                                                  SRange &window) const {
+  real x_use, y;
+  unsigned flags = locate(rho_star, ye, x_use, y);
+
+  // With no warm start, the seed table supplies one where it can; the solve
+  // is the same safeguarded one either way, it only starts nearer the root.
+  const real u_start = detail::aeval_is_nan(u_guess) ? seed_u(seed, x_use, y, s) : u_guess;
+
+  // WP1: inside the physical box in x, try the pencil first; any iterate
+  // leaving its three cells (or a non-positive slope) falls back to the
+  // full solve below, unchanged.
+  if (use_pencil != 0 && !need_window && !detail::aeval_is_nan(u_start) && x_use >= x_lo &&
+      x_use <= x_hi) {
+    const detail::Pencil pc = detail::pencil_make(sigma, x_use, y, u_start);
+    real u;
+    int iters;
+    if (detail::pencil_solve(pc, detail::PencilIdentity{}, s, u_start, u, iters)) {
+      const real nan = nan_real();
+      window = SRange{nan, nan};
+      return eval_at(x_use, u, y, detail::aeval_landing_flags(u, u_lo, u_hi, flags, true), iters);
+    }
+  }
+
+  // T-solve, sigma_ext(x_use,u,y) = s for u, on the EXTENDED u bracket
+  // (M2d-2). sigma_ext is monotone in u by the u-tail's slope-floor guard,
+  // so the bracket is globally invertible; its ends are the extended entropy
+  // window at this point.
+  const detail::ExtendedFieldSampler smp{&sigma, x_use, y, sigma_ext_spec()};
+  const detail::USolve r = detail::solve_u(smp, s, u_ext_lo, u_ext_hi, u_start, max_iter, need_window);
+  window = SRange{r.f_lo, r.f_hi};
+  flags = detail::aeval_landing_flags(r.u, u_lo, u_hi, flags, r.converged);
+
+  // --- 4-6: chain rule and derived quantities at the located point -------
+  return eval_at(x_use, r.u, y, flags, r.iters);
+}
+
+EEOS_HOST_DEVICE inline EOSPoint EntropyEOSView::entropy_from_energy(real rho_star, real ye, real U,
+                                                                      real u_guess, int /*n_iter*/,
+                                                                      real &s_out) const {
+  real x_use, y;
+  unsigned flags = locate(rho_star, ye, x_use, y);
+  // U = (1 + Uh)/kappa - 1 and Uh + shift_hat = 10^L/c^2, so a target in U
+  // is one in L. The causal cap on L's tail slope applies only above the
+  // seam and does not depend on u, so passing it everywhere solves exactly
+  // the field eval_at() samples (the M3k lock moves only L's x-track).
+  const real E_target = (kappa * (real(1) + U) - real(1) + shift_hat) / inv_c2;
+  real u = u_ext_lo;
+  int iters = 0;
+  bool converged = true;
+  if (E_target > real(0)) {
+    const detail::ExtendedFieldSampler smp{&L, x_use, y, L_ext_spec(u_high_b_cap(x_use, y))};
+    const detail::USolve r =
+        detail::solve_u(smp, std::log10(E_target), u_ext_lo, u_ext_hi, u_guess, max_iter, true);
+    u = r.u;
+    iters = r.iters;
+    converged = r.converged;
+  }
+  flags = detail::aeval_landing_flags(u, u_lo, u_hi, flags, converged);
+  s_out = detail::aeval_extended(sigma, x_use, u, y, sigma_ext_spec()).f;
+  return eval_at(x_use, u, y, flags, iters);
+}
+
+EEOS_HOST_DEVICE inline EOSPoint EntropyEOSView::eval_at(real x_use, real u, real y, unsigned flags,
+                                                          int iters) const {
+  // --- 4: spline evaluations at the located point (extended) -------------
+  const BsplineEval3 sig = detail::aeval_extended(sigma, x_use, u, y, sigma_ext_spec());
+  // M3g: above the u_hi seam, L's tail slope is held to the causal bound
+  // b <= (1 + cs2_ext_cap)*alpha, alpha being sigma's own log-tail growth
+  // rate at the same seam (one extra sigma sample, on this path only); M3k:
+  // the same sample's g_xu locks L's secondary track to the drift-free ratio.
+  detail::SigmaUHigh sh{real(0), real(0), real(0), real(0)};
+  if (u > u_hi) {
+    sh = detail::aeval_sigma_u_high(sigma, detail::aeval_clamp(x_use, x_lo, x_hi), u_hi, y,
+                                     ext_slope_floor_sigma);
+  }
+  const real b_cap = sh.alpha > real(0) ? (real(1) + cs2_ext_cap) * sh.alpha : real(0);
+  const BsplineEval3 Lv =
+      detail::aeval_extended(L, x_use, u, y, L_ext_spec(b_cap, sh));
+
+  return detail::two_field_point(sig, Lv, x_use, u, kappa, shift_hat, conv_t, inv_c2, flags, iters);
 }
 
 } // namespace eeos

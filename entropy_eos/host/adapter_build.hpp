@@ -74,7 +74,41 @@ struct BuildOptions {
   // M3g u-high tail's launch point -- becomes the last row kept, and states
   // above it are served by that causal tail (flag_ext_s_high). Must be >= 0.
   int trim_t_hi_rows = 0;
+
+  // 2.0.0 (CODE.md "M5a"). build_seed: fit the cold-start temperature seed
+  // (core/adapter_eval.hpp's SeedView; ~7% of the coefficient memory, a
+  // fraction of a second per table). use_pencil: run warm and seeded
+  // T-solves on a 1-D pencil inside the box (WP1). Either false restores the
+  // 1.x solve path (up to the 2.0.0 final Newton step and lazy ends).
+  bool build_seed = true;
+  bool use_pencil = true;
+
+  // 2.0.0, build_free_energy_eos() only: clamp the fit of Phi at the two
+  // u-ends to the table's own entropy, Phi_u = -ln10*That*s, instead of
+  // not-a-knot (eos-free-energy.md S2). false gives the handoff study's
+  // plain fit.
+  bool phi_clamped_ends = true;
 };
+
+// The 2.0.0 additions to a built EntropyEOS that are computed from its own
+// view after the fit (see build_entropy_eos()).
+struct EntropyEOSExtras {
+  // Temperature seed (SeedView): its u-spline over (x, eta, y) and the 2-D
+  // a/b planes, dims (mx+2, 2, my+2). Empty vectors: no seed.
+  int seed_mx = 0, seed_meta = 0, seed_my = 0;
+  double seed_x0 = 0, seed_hx = 1, seed_heta = 1, seed_y0 = 0, seed_hy = 1, seed_s0 = 0.01;
+  std::vector<double> seed_u;
+  std::vector<double> seed_ab;
+  double s_width_min = 0.0;
+  bool use_pencil = true;
+  unsigned long long fingerprint = 0;
+};
+
+// A hash of every value of the table's axes and of its "logenergy" field
+// (FNV-1a over the IEEE bit patterns): an identity within one process, used
+// to pair a composition table with the EOS built from the same file. Taken
+// before any trim. Never 0 (0 means "unknown").
+unsigned long long table_fingerprint(const RawTable &table);
 
 // One location recorded by the monotonicity audit below: the refined-grid
 // point (in the *unshifted* table's own (x,u,y) coordinates -- the kappa
@@ -117,6 +151,11 @@ public:
 
   EntropyEOSView view() const;
 
+  // Build-time only: attach the seed, window bound, pencil switch and
+  // fingerprint, which are computed from this object's own view().
+  void set_extras(EntropyEOSExtras extras) { extras_ = std::move(extras); }
+  const EntropyEOSExtras &extras() const { return extras_; }
+
   // M4 device mirroring hooks (eos-device-interface.md S4a): the two
   // coefficient blobs are the ONLY memory view() points at that outlives the
   // call -- everything else in an EntropyEOSView is scalars copied by value.
@@ -125,10 +164,18 @@ public:
   // entropy_eos/device/ RAII mirrors are thin wrappers over exactly this.
   const std::vector<double> &sigma_coeffs() const { return sigma_.coeffs(); }
   const std::vector<double> &L_coeffs() const { return L_.coeffs(); }
+  // 2.0.0: the temperature seed's two blobs (empty when there is no seed).
+  const std::vector<double> &seed_u_coeffs() const { return extras_.seed_u; }
+  const std::vector<double> &seed_ab_coeffs() const { return extras_.seed_ab; }
 
-  // view() with the two coefficient pointers replaced by caller-owned copies
-  // (device or host). view_with(view().sigma.c, view().L.c) == view().
-  EntropyEOSView view_with(const real *sigma_c, const real *L_c) const;
+  // view() with the coefficient pointers replaced by caller-owned copies
+  // (device or host): view_with(v.sigma.c, v.L.c, v.seed.u.c, v.seed.ab) ==
+  // view() for v = view(). 2.0.0 added the two seed pointers (null where
+  // there is no seed).
+  EntropyEOSView view_with(const real *sigma_c, const real *L_c, const real *seed_u_c,
+                           const real *seed_ab_c) const;
+
+  unsigned long long fingerprint() const { return extras_.fingerprint; }
 
   double kappa() const { return kappa_; }
   double m_B_star_g() const { return m_B_star_g_; }
@@ -166,6 +213,7 @@ private:
   double ext_slope_floor_sigma_, ext_slope_floor_L_, cs2_ext_cap_;
   int max_iter_;
   AdapterAudit audit_;
+  EntropyEOSExtras extras_;
 };
 
 // Builds an EntropyEOS from `table` (see the module comment). Steps (see

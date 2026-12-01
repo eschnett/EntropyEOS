@@ -1742,6 +1742,190 @@ CausalEnvelope causal_envelope(const std::vector<double> &h, double eps_node, do
   return out;
 }
 
+// --- 2.0.0 free-energy consistency stages (repair.hpp, RepairOptions::
+// free_energy_monotone / first_law_refit; HANDOFF WP5) ------------------------
+
+namespace {
+
+// Pool-adjacent-violators: the weighted least-squares projection of v onto
+// non-increasing sequences.
+std::vector<double> pava_nonincreasing(const std::vector<double> &v, const std::vector<double> &w) {
+  std::vector<double> val, wt;
+  std::vector<size_t> len;
+  for (size_t i = 0; i < v.size(); ++i) {
+    val.push_back(v[i]);
+    wt.push_back(w[i]);
+    len.push_back(1);
+    while (val.size() >= 2 && val[val.size() - 2] < val.back()) {
+      const size_t n = val.size();
+      const double W = wt[n - 2] + wt[n - 1];
+      val[n - 2] = (wt[n - 2] * val[n - 2] + wt[n - 1] * val[n - 1]) / W;
+      wt[n - 2] = W;
+      len[n - 2] += len[n - 1];
+      val.pop_back();
+      wt.pop_back();
+      len.pop_back();
+    }
+  }
+  std::vector<double> out;
+  for (size_t b = 0; b < val.size(); ++b)
+    for (size_t k = 0; k < len[b]; ++k) out.push_back(val[b]);
+  return out;
+}
+
+struct FeColumn {
+  std::vector<double> m, s, eps, phi;
+};
+
+// Counts of check_table()'s first_law_bracket intervals and
+// free_energy_rising columns over the whole table.
+void fe_counts(const RawTable &t, double m_B, size_t &bracket, size_t &rising) {
+  const std::vector<double> &S = t.field("entropy"), &L = t.field("logenergy");
+  const double shift = t.energy_shift();
+  bracket = rising = 0;
+  for (size_t k = 0; k < t.nye(); ++k)
+    for (size_t i = 0; i < t.nrho(); ++i) {
+      double phi0 = 0;
+      bool rise = false;
+      for (size_t j = 0; j < t.ntemp(); ++j) {
+        const double m = MeV_to_erg / m_B * t.temp(j);
+        const double e = std::pow(10.0, L[t.index(i, j, k)]) - shift;
+        const double phi = e - m * S[t.index(i, j, k)];
+        if (j == 0) phi0 = phi;
+        if (phi0 - phi < 0) rise = true;
+        if (j + 1 < t.ntemp()) {
+          const double m1 = MeV_to_erg / m_B * t.temp(j + 1);
+          const double ds = S[t.index(i, j + 1, k)] - S[t.index(i, j, k)];
+          if (ds > 0) {
+            const double e1 = std::pow(10.0, L[t.index(i, j + 1, k)]) - shift;
+            const double th = ((e1 - e) / ds - m) / (m1 - m);
+            if (!(th >= 0 && th <= 1)) ++bracket;
+          }
+        }
+      }
+      rising += rise;
+    }
+}
+
+void free_energy_stages(RawTable &table, const RepairOptions &opts, RepairResult::FreeEnergySummary &sum) {
+  std::vector<double> &S = table.field("entropy");
+  std::vector<double> &L = table.field("logenergy");
+  const double shift = table.energy_shift();
+  const size_t nT = table.ntemp();
+  fe_counts(table, opts.m_B_g, sum.bracket_before, sum.rising_before);
+  std::vector<double> m(nT);
+  for (size_t j = 0; j < nT; ++j) m[j] = MeV_to_erg / opts.m_B_g * table.temp(j);
+  // An edit smaller than the stored representation's rounding is not made,
+  // so that a second run changes nothing.
+  const double eps64 = 64 * std::numeric_limits<double>::epsilon();
+
+  for (size_t k = 0; k < table.nye(); ++k)
+    for (size_t i = 0; i < table.nrho(); ++i) {
+      std::vector<double> s(nT), e(nT), phi(nT);
+      auto load = [&]() {
+        for (size_t j = 0; j < nT; ++j) {
+          s[j] = S[table.index(i, j, k)];
+          e[j] = std::pow(10.0, L[table.index(i, j, k)]) - shift;
+          phi[j] = e[j] - m[j] * s[j];
+        }
+      };
+      auto write = [&](const std::vector<double> &s_new, const std::vector<double> &e_new) {
+        bool any = false;
+        for (size_t j = 0; j < nT; ++j) {
+          const size_t idx = table.index(i, j, k);
+          const double Lnew = std::log10(e_new[j] + shift);
+          if (std::fabs(Lnew - L[idx]) > eps64 * std::fabs(L[idx])) {
+            L[idx] = Lnew;
+            any = true;
+          }
+          if (std::fabs(s_new[j] - S[idx]) > eps64 * std::max(std::fabs(S[idx]), 1.0)) {
+            S[idx] = s_new[j];
+            any = true;
+          }
+        }
+        return any;
+      };
+      load();
+      // The representation's rounding of Phi, for the violation tests.
+      double tol = 0;
+      for (size_t j = 0; j < nT; ++j) tol = std::max(tol, eps64 * (std::fabs(e[j]) + shift + std::fabs(m[j] * s[j])));
+
+      if (opts.free_energy_monotone) {
+        sum.ran_monotone = true;
+        bool rises = false;
+        for (size_t j = 1; j < nT; ++j) rises = rises || phi[j] > phi[j - 1] + tol;
+        if (rises) {
+          std::vector<double> ph = pava_nonincreasing(phi, std::vector<double>(nT, 1.0));
+          // Strictly decreasing by a few rounding units, so that a pooled
+          // (equal) run cannot come back rising through log10/pow.
+          for (size_t j = 1; j < nT; ++j) ph[j] = std::min(ph[j], ph[j - 1] - 4 * tol);
+          std::vector<double> e_new(nT);
+          for (size_t j = 0; j < nT; ++j) e_new[j] = ph[j] + m[j] * s[j];
+          if (write(s, e_new)) ++sum.columns_monotone;
+          load();
+        }
+      }
+
+      if (opts.first_law_refit) {
+        sum.ran_refit = true;
+        bool bad = false;
+        for (size_t j = 0; j + 1 < nT && !bad; ++j) {
+          const double ds = s[j + 1] - s[j];
+          const double th = ds > 0 ? ((e[j + 1] - e[j]) / ds - m[j]) / (m[j + 1] - m[j]) : 0.5;
+          bad = !(th >= -1e-6 && th <= 1 + 1e-6) || phi[j + 1] > phi[j] + tol;
+        }
+        if (bad) {
+          std::vector<double> g(nT - 1), dm(nT - 1);
+          for (size_t j = 0; j + 1 < nT; ++j) {
+            dm[j] = m[j + 1] - m[j];
+            g[j] = (phi[j + 1] - phi[j]) / dm[j];
+          }
+          g = pava_nonincreasing(g, dm);
+          // Strictly concave and decreasing by a margin far above the stored
+          // representation's rounding (tol): with ties left by the pooling,
+          // neighbouring node entropies would coincide and theta would be
+          // rounding noise.
+          for (size_t j = 0; j + 1 < nT; ++j) {
+            const double margin = 1e3 * tol / dm[j];
+            g[j] = std::min(g[j], -margin);
+            if (j > 0) g[j] = std::min(g[j], g[j - 1] - margin);
+          }
+          std::vector<double> cum(nT, 0.0);
+          for (size_t j = 1; j < nT; ++j) cum[j] = cum[j - 1] + g[j - 1] * dm[j - 1];
+          double c = 0;
+          for (size_t j = 0; j < nT; ++j) c += phi[j] - cum[j];
+          c /= static_cast<double>(nT);
+          // Each node's entropy moves the least amount into its interval
+          // [-g_{j-1}, -g_j], kept a tenth of the interval's width inside it
+          // (at an end, of the neighbouring interval's).
+          std::vector<double> s_new(nT), e_new(nT);
+          for (size_t j = 0; j < nT; ++j) {
+            double lo, hi;
+            if (j == 0) {
+              hi = -g[0];
+              lo = hi - (nT > 2 ? g[0] - g[1] : std::fabs(g[0]));
+            } else if (j + 1 == nT) {
+              lo = -g[j - 1];
+              hi = lo + (nT > 2 ? g[j - 2] - g[j - 1] : std::fabs(g[j - 1]));
+            } else {
+              lo = -g[j - 1];
+              hi = -g[j];
+            }
+            const double w = 0.1 * (hi - lo);
+            const double sl = j == 0 ? -INFINITY : lo + w;
+            const double sh = j + 1 == nT ? INFINITY : hi - w;
+            s_new[j] = std::min(std::max(s[j], sl), sh);
+            e_new[j] = c + cum[j] + m[j] * s_new[j];
+          }
+          if (write(s_new, e_new)) ++sum.columns_refit;
+        }
+      }
+    }
+  fe_counts(table, opts.m_B_g, sum.bracket_after, sum.rising_after);
+}
+
+} // namespace
+
 RepairResult repair_table(RawTable &table, const RepairOptions &options) {
   // Validate every listed field before touching any of them, so a throw
   // leaves `table` completely untouched (CODE.md: structural problems mean
@@ -1901,6 +2085,12 @@ RepairResult repair_table(RawTable &table, const RepairOptions &options) {
     }
   }
 
+  // 2.0.0: the free-energy consistency stages (opt-in), last.
+  if ((options.free_energy_monotone || options.first_law_refit) && both_fields &&
+      table.has_attribute("energy_shift")) {
+    free_energy_stages(table, options, result.free_energy);
+  }
+
   // Final write-back, per field: diff the FINAL data (after every stage
   // above) against the pre-repair original, in the fixed (field, kYe, irho,
   // jT) order RepairResult::entries documents -- independent of how any
@@ -2029,6 +2219,14 @@ void RepairResult::print(std::ostream &os) const {
     os << "    spline-safe-3d: rounds_used=" << s.rounds3d_used
        << " points_diffused=" << s.points_diffused_3d
        << " violations_remaining=" << s.violations3d_remaining << "\n";
+  }
+
+  const FreeEnergySummary &f = free_energy;
+  if (f.ran_monotone || f.ran_refit) {
+    os << "  free-energy stages:" << (f.ran_monotone ? " monotone" : "") << (f.ran_refit ? " first-law-refit" : "")
+       << " columns_monotone=" << f.columns_monotone << " columns_refit=" << f.columns_refit
+       << " first_law_bracket " << f.bracket_before << " -> " << f.bracket_after << " free_energy_rising "
+       << f.rising_before << " -> " << f.rising_after << "\n";
   }
 
   const CausalCapSummary &c = causal_cap;

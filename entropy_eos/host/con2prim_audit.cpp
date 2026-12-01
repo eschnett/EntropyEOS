@@ -224,7 +224,8 @@ bool prim2con_out_finite(const Prim2ConOut &out) {
 // The per-component denominators carry the same D-scaled floor as
 // tests/test_con2prim.cpp's run_one(): a momentum component that is genuinely
 // negligible next to D must not dominate the metric.
-double policy_resolve_err(const EntropyEOSView &view, const Con2PrimOptions &solver,
+template <class View>
+double policy_resolve_err(const View &view, const Con2PrimOptions &solver,
                           const Con2PrimIn &back, double s_g, double w_g, double u_g, bool &ok) {
   const double inf = std::numeric_limits<double>::infinity();
   const Con2PrimOut re = con2prim(view, back, solver, s_g, w_g, u_g);
@@ -266,14 +267,15 @@ struct PolicyJudge {
   double warm_err = 0.0;
 };
 
-PolicyJudge judge_policy_output(const EntropyEOSView &view, const PolicyOptions &pol,
+template <class View>
+PolicyJudge judge_policy_output(const View &view, const ProjectionOptions &proj,
                                 const Con2PrimOptions &solver, const Con2PrimSafeOut &so) {
   PolicyJudge j;
   j.flagged = so.policy_flags != 0u;
 
   const PrimState ps{so.base.rho, so.base.s, so.base.ye, so.base.w};
   j.valid = c2p_out_finite(so.base) && prim2con_out_finite(so.cons) && so.cons.D > 0.0 &&
-            check_prim_state(view, ps, pol) == 0u;
+            check_prim_state(view, ps, proj) == 0u;
 
   const Con2PrimIn back{so.cons.D, so.cons.tau, so.cons.D_Y, so.cons.S_par, so.cons.S_perp, so.cons.B2};
   j.warm_err = policy_resolve_err(view, solver, back, so.base.s, so.base.w, so.base.eos.u_solved, j.warm_ok);
@@ -284,18 +286,22 @@ PolicyJudge judge_policy_output(const EntropyEOSView &view, const PolicyOptions 
   return j;
 }
 
-// One deterministic broken-state battery case.
+// One deterministic broken-state battery case: both levels of the 2.0.0
+// policy (con2prim_safe() then apply_policy()) run with `proj` and `pol`.
 struct PolicyBatteryCase {
   const char *name;
   Con2PrimIn cin;
+  ProjectionOptions proj;
   PolicyOptions pol;
 };
 
 // The fixed broken-state battery: the con2prim-entropy-rapidity.md S11
 // taxonomy, one case per failure mode, built from the view and the audit's
-// own PolicyOptions so it scales with whatever table is being audited.
+// own options so it scales with whatever table is being audited.
 // Deterministic by construction (no PRNG).
-std::vector<PolicyBatteryCase> make_policy_battery(const EntropyEOSView &view, const PolicyOptions &pol) {
+template <class View>
+std::vector<PolicyBatteryCase> make_policy_battery(const View &view, const ProjectionOptions &proj,
+                                                   const PolicyOptions &pol) {
   const double nan = std::numeric_limits<double>::quiet_NaN();
   const double inf = std::numeric_limits<double>::infinity();
 
@@ -312,48 +318,47 @@ std::vector<PolicyBatteryCase> make_policy_battery(const EntropyEOSView &view, c
       prim2con(view, rho_mid, s_mid, ye_mid, 2.0, 3.0 * rho_mid * pt.h, 0.4, pt.u_solved);
   const Con2PrimIn base_in{base.D, base.tau, base.D_Y, base.S_par, base.S_perp, base.B2};
 
-  // Both collapse modes are exercised EXPLICITLY (never through the default,
-  // so a default flip cannot silently turn one battery family into a
-  // mislabeled copy of the other).
+  // Both collapse treatments are exercised EXPLICITLY (level 1 projects onto
+  // the rho_max face; level 2 then keeps it, or writes the atmosphere).
   PolicyOptions pol_atm = pol;
   pol_atm.collapse_to_atmosphere = true;
   PolicyOptions pol_ceil = pol;
   pol_ceil.collapse_to_atmosphere = false;
 
-  // w_cap tightened WITHOUT re-deriving D_max/tau_max: those are derived
-  // FROM w_cap (tau_max ~ cosh(w_cap)^2), so re-deriving them here would
-  // classify the w = 5 state below as a step-1 collapse and the w-cap path
-  // would never be exercised. See core/state_policy.hpp.
-  PolicyOptions pol_cap = pol;
-  pol_cap.w_cap = std::acosh(10.0);
+  // A tighter rapidity cap, so that a w = 5 state exercises the w_cap face.
+  ProjectionOptions proj_cap = proj;
+  proj_cap.w_cap = std::acosh(10.0);
 
-  const double D_atm = 0.5 * pol.rho_atm;
+  const double D_atm = 0.5 * proj.rho_min;
   const double D_atm_Y = D_atm * ye_mid;
+  const double rho_max = std::pow(10.0, view.x_hi);
+  const double D_big = 1e6 * rho_max * std::cosh(proj.w_cap > 0 ? proj.w_cap : std::acosh(100.0));
+  const double tau_big = 1e6 * D_big;
 
   std::vector<PolicyBatteryCase> out;
 
   // (1) Vacuum / sub-atmosphere, including garbage tau and momentum.
-  out.push_back({"atm_vacuum", Con2PrimIn{D_atm, 0.0, D_atm_Y, 0.0, 0.0, 0.0}, pol});
-  out.push_back({"atm_tau_absurd", Con2PrimIn{D_atm, 1e30, D_atm_Y, 1e20, 1e20, 0.0}, pol});
+  out.push_back({"atm_vacuum", Con2PrimIn{D_atm, 0.0, D_atm_Y, 0.0, 0.0, 0.0}, proj, pol});
+  out.push_back({"atm_tau_absurd", Con2PrimIn{D_atm, 1e30, D_atm_Y, 1e20, 1e20, 0.0}, proj, pol});
   out.push_back(
-      {"atm_tau_negative", Con2PrimIn{D_atm, -1e10 * D_atm, D_atm_Y, 1e3 * D_atm, 1e3 * D_atm, 0.0}, pol});
+      {"atm_tau_negative", Con2PrimIn{D_atm, -1e10 * D_atm, D_atm_Y, 1e3 * D_atm, 1e3 * D_atm, 0.0}, proj, pol});
   out.push_back({"atm_magnetized",
-                 Con2PrimIn{D_atm, 1e3 * D_atm, D_atm_Y, 1e2 * D_atm, 1e2 * D_atm, 1e6 * D_atm}, pol});
-  out.push_back({"atm_tiny_D", Con2PrimIn{1e-30 * D_atm, 0.0, 0.0, 0.0, 0.0, 0.0}, pol});
+                 Con2PrimIn{D_atm, 1e3 * D_atm, D_atm_Y, 1e2 * D_atm, 1e2 * D_atm, 1e6 * D_atm}, proj, pol});
+  out.push_back({"atm_tiny_D", Con2PrimIn{1e-30 * D_atm, 0.0, 0.0, 0.0, 0.0, 0.0}, proj, pol});
 
-  // (2) Collapse: D and/or tau growing without bound, both policies.
-  const Con2PrimIn col_both{1e6 * pol.D_max, 1e6 * pol.tau_max, 1e6 * pol.D_max * ye_mid, 0.0, 0.0, 0.0};
-  const Con2PrimIn col_mom{1e6 * pol.D_max, 1e6 * pol.tau_max, 1e6 * pol.D_max * ye_mid, 1e30, 1e30, 0.0};
-  const Con2PrimIn col_tau{rho_mid, 1e6 * pol.tau_max, rho_mid * ye_mid, 1e20, 1e20, 0.0};
-  const Con2PrimIn col_D{1e6 * pol.D_max, base.tau, 1e6 * pol.D_max * ye_mid, 1e10, 1e10, 0.0};
-  out.push_back({"collapse_atm_D_and_tau", col_both, pol_atm});
-  out.push_back({"collapse_atm_superluminal", col_mom, pol_atm});
-  out.push_back({"collapse_atm_tau_only", col_tau, pol_atm});
-  out.push_back({"collapse_atm_D_only", col_D, pol_atm});
-  out.push_back({"collapse_ceiling_D_and_tau", col_both, pol_ceil});
-  out.push_back({"collapse_ceiling_superluminal", col_mom, pol_ceil});
-  out.push_back({"collapse_ceiling_tau_only", col_tau, pol_ceil});
-  out.push_back({"collapse_ceiling_D_only", col_D, pol_ceil});
+  // (2) Collapse: D and/or tau growing without bound, both treatments.
+  const Con2PrimIn col_both{D_big, tau_big, D_big * ye_mid, 0.0, 0.0, 0.0};
+  const Con2PrimIn col_mom{D_big, tau_big, D_big * ye_mid, 1e30, 1e30, 0.0};
+  const Con2PrimIn col_tau{rho_mid, 1e6 * tau_big, rho_mid * ye_mid, 1e20, 1e20, 0.0};
+  const Con2PrimIn col_D{D_big, base.tau, D_big * ye_mid, 1e10, 1e10, 0.0};
+  out.push_back({"collapse_atm_D_and_tau", col_both, proj, pol_atm});
+  out.push_back({"collapse_atm_superluminal", col_mom, proj, pol_atm});
+  out.push_back({"collapse_atm_tau_only", col_tau, proj, pol_atm});
+  out.push_back({"collapse_atm_D_only", col_D, proj, pol_atm});
+  out.push_back({"collapse_ceiling_D_and_tau", col_both, proj, pol_ceil});
+  out.push_back({"collapse_ceiling_superluminal", col_mom, proj, pol_ceil});
+  out.push_back({"collapse_ceiling_tau_only", col_tau, proj, pol_ceil});
+  out.push_back({"collapse_ceiling_D_only", col_D, proj, pol_ceil});
 
   // (3) Non-finite: NaN and Inf planted in each conservative in turn.
   static const char *const field_names[12] = {
@@ -365,35 +370,35 @@ std::vector<PolicyBatteryCase> make_policy_battery(const EntropyEOSView &view, c
       Con2PrimIn cin = base_in;
       double *slots[6] = {&cin.D, &cin.tau, &cin.D_Y, &cin.S_par, &cin.S_perp, &cin.B2};
       *slots[field] = (bv == 0) ? nan : inf;
-      out.push_back({field_names[bv * 6 + field], cin, pol});
+      out.push_back({field_names[bv * 6 + field], cin, proj, pol});
     }
   }
 
   // (4) Broken-but-finite input: D <= 0, and a negative B^2 (a squared norm
-  // cannot be negative -- core/state_policy.hpp step 0).
+  // cannot be negative -- flag_pol_nonfinite).
   {
     Con2PrimIn cin = base_in;
     cin.D = 0.0;
-    out.push_back({"nonpositive_D_zero", cin, pol});
+    out.push_back({"nonpositive_D_zero", cin, proj, pol});
     cin.D = -base.D;
-    out.push_back({"nonpositive_D_negative", cin, pol});
+    out.push_back({"nonpositive_D_negative", cin, proj, pol});
     cin = base_in;
     cin.B2 = -base.B2;
-    out.push_back({"negative_B2", cin, pol});
+    out.push_back({"negative_B2", cin, proj, pol});
   }
 
   // (5) tau below the coldest state this (D, |S|) can express.
   {
     Con2PrimIn cin = base_in;
     cin.tau = base.tau / 10.0;
-    out.push_back({"tau_below_cold_floor", cin, pol});
+    out.push_back({"tau_below_cold_floor", cin, proj, pol});
   }
 
   // (6) A rapidity above the cap (a legitimate state under a tighter cap).
   {
     const Prim2ConOut t5 = prim2con(view, rho_mid, s_mid, ye_mid, 5.0, 0.0, 0.3, pt.u_solved);
     out.push_back({"w_above_cap",
-                   Con2PrimIn{t5.D, t5.tau, t5.D_Y, t5.S_par, t5.S_perp, t5.B2}, pol_cap});
+                   Con2PrimIn{t5.D, t5.tau, t5.D_Y, t5.S_par, t5.S_perp, t5.B2}, proj_cap, pol});
   }
 
   // (7) Ye outside the table range (Ye = D_Y/D is exact, so this is purely a
@@ -401,9 +406,9 @@ std::vector<PolicyBatteryCase> make_policy_battery(const EntropyEOSView &view, c
   {
     Con2PrimIn cin = base_in;
     cin.D_Y = 0.0;
-    out.push_back({"ye_below_range", cin, pol});
+    out.push_back({"ye_below_range", cin, proj, pol});
     cin.D_Y = base.D * (view.y_hi + 0.2);
-    out.push_back({"ye_above_range", cin, pol});
+    out.push_back({"ye_above_range", cin, proj, pol});
   }
 
   return out;
@@ -426,7 +431,8 @@ struct SampledState {
   bool cold = false; // true if this state also gets a cold-start pass (every 10th)
 };
 
-SampledState sample_state(const EntropyEOSView &view, unsigned seed, size_t k,
+template <class View>
+SampledState sample_state(const View &view, unsigned seed, size_t k,
                            const Con2PrimCheckOptions &opts) {
   SampledState st;
   SampleRng rng(seed, k);
@@ -493,11 +499,11 @@ SampledState sample_state(const EntropyEOSView &view, unsigned seed, size_t k,
 
 } // namespace
 
-Con2PrimReport check_con2prim(const EntropyEOS &adapter, const Con2PrimCheckOptions &opts) {
+template <class EOS> Con2PrimReport check_con2prim_impl(const EOS &adapter, const Con2PrimCheckOptions &opts) {
   Con2PrimReport report;
   report.n_states = opts.n_states;
 
-  const EntropyEOSView view = adapter.view();
+  const auto view = adapter.view();
   const size_t n = opts.n_states;
   const double nan = std::numeric_limits<double>::quiet_NaN();
 
@@ -717,33 +723,33 @@ Con2PrimReport check_con2prim(const EntropyEOS &adapter, const Con2PrimCheckOpti
   if (opts.policy) {
     report.policy_ran = true;
 
-    // rho_atm: half the smallest D the sampled set contains, so no valid
+    // rho_min: half the smallest D the sampled set contains, so no valid
     // sampled state can trip the atmosphere trigger (a caller-supplied value
     // is lowered to that when it is larger -- see the header).
     double min_D = std::numeric_limits<double>::infinity();
     for (size_t k = 0; k < n; ++k) min_D = std::min(min_D, static_cast<double>(states[k].cin.D));
-    double rho_atm = 0.5 * min_D;
-    if (!std::isfinite(rho_atm) || rho_atm <= 0.0) rho_atm = std::pow(10.0, view.x_lo);
-    if (std::isfinite(opts.policy_rho_atm) && opts.policy_rho_atm > 0.0) {
-      rho_atm = std::min(rho_atm, opts.policy_rho_atm);
+    double rho_min = 0.5 * min_D;
+    if (!std::isfinite(rho_min) || rho_min <= 0.0) rho_min = std::pow(10.0, view.x_lo);
+    if (std::isfinite(opts.policy_rho_min) && opts.policy_rho_min > 0.0) {
+      rho_min = std::min(rho_min, opts.policy_rho_min);
     }
 
-    // w_cap: above the sampled rapidity range, so neither the cap nor the
-    // D_max/tau_max bounds DERIVED from it can fire on a valid sampled state.
+    // w_cap: above the sampled rapidity range, so the cap cannot fire on a
+    // valid sampled state.
     double w_cap = std::max(std::acosh(100.0), opts.w_max_sample + 0.5);
     if (std::isfinite(opts.policy_w_cap) && opts.policy_w_cap > 0.0) {
       w_cap = std::max(w_cap, opts.policy_w_cap);
     }
     w_cap = std::min(w_cap, 0.9 * opts.solver.w_max);
 
-    PolicyOptions pol = default_policy(view, rho_atm);
-    pol.w_cap = w_cap;
-    policy_derive_bounds(view, pol);
-    report.policy_rho_atm_used = pol.rho_atm;
-    report.policy_w_cap_used = pol.w_cap;
+    ProjectionOptions proj = default_projection(view, rho_min);
+    proj.w_cap = w_cap;
+    const PolicyOptions pol;
+    report.policy_rho_min_used = proj.rho_min;
+    report.policy_w_cap_used = proj.w_cap;
 
-    // Pass A (TIMED): con2prim_safe() over the SAME warm state set, with the
-    // same warm-start guesses, so this is directly comparable to
+    // Pass A (TIMED): both levels over the SAME warm state set, with the same
+    // warm-start guesses, so this is directly comparable to
     // solves_per_sec_warm.
     std::vector<Con2PrimSafeOut> safe(n);
     const auto tp0 = std::chrono::steady_clock::now();
@@ -752,7 +758,8 @@ Con2PrimReport check_con2prim(const EntropyEOS &adapter, const Con2PrimCheckOpti
 #endif
     for (size_t k = 0; k < n; ++k) {
       const SampledState &s = states[k];
-      safe[k] = con2prim_safe(view, s.cin, opts.solver, pol, s.s_guess, s.w_guess, s.u_guess);
+      const Con2PrimSafeOut l1 = con2prim_safe(view, s.cin, opts.solver, proj, s.s_guess, s.w_guess, s.u_guess);
+      safe[k] = apply_policy(view, s.cin, l1, proj, pol);
     }
     const auto tp1 = std::chrono::steady_clock::now();
     const double policy_seconds = std::chrono::duration<double>(tp1 - tp0).count();
@@ -774,7 +781,7 @@ Con2PrimReport check_con2prim(const EntropyEOS &adapter, const Con2PrimCheckOpti
       // The returned state must ALWAYS be valid -- the never-fails contract.
       const PrimState out_ps{so.base.rho, so.base.s, so.base.ye, so.base.w};
       if (!(c2p_out_finite(so.base) && prim2con_out_finite(so.cons) && so.cons.D > 0.0 &&
-            check_prim_state(view, out_ps, pol) == 0u)) {
+            check_prim_state(view, out_ps, proj) == 0u)) {
         ++loc_invalid[tid];
       }
 
@@ -801,8 +808,8 @@ Con2PrimReport check_con2prim(const EntropyEOS &adapter, const Con2PrimCheckOpti
                                     plain.result == C2PResult::converged_fallback);
       const PrimState truth_ps{st.rho, st.s, st.ye, st.w};
       const PrimState solved_ps{plain.rho, plain.s, plain.ye, plain.w};
-      if (plain_converged && c2p_out_finite(plain) && check_prim_state(view, truth_ps, pol) == 0u &&
-          check_prim_state(view, solved_ps, pol) == 0u) {
+      if (plain_converged && c2p_out_finite(plain) && check_prim_state(view, truth_ps, proj) == 0u &&
+          check_prim_state(view, solved_ps, proj) == 0u) {
         ++loc_valid_touched[tid];
       }
     }
@@ -817,11 +824,12 @@ Con2PrimReport check_con2prim(const EntropyEOS &adapter, const Con2PrimCheckOpti
     }
 
     // Pass C: the deterministic broken-state battery.
-    const std::vector<PolicyBatteryCase> battery = make_policy_battery(view, pol);
+    const std::vector<PolicyBatteryCase> battery = make_policy_battery(view, proj, pol);
     report.policy_battery_n = battery.size();
     for (const PolicyBatteryCase &c : battery) {
-      const Con2PrimSafeOut so = con2prim_safe(view, c.cin, opts.solver, c.pol);
-      const PolicyJudge j = judge_policy_output(view, c.pol, opts.solver, so);
+      const Con2PrimSafeOut so =
+          apply_policy(view, c.cin, con2prim_safe(view, c.cin, opts.solver, c.proj), c.proj, c.pol);
+      const PolicyJudge j = judge_policy_output(view, c.proj, opts.solver, so);
       if (!j.valid || !j.warm_ok || !(j.warm_err <= opts.policy_tol_resolve)) {
         ++report.policy_battery_n_invalid;
       }
@@ -832,6 +840,14 @@ Con2PrimReport check_con2prim(const EntropyEOS &adapter, const Con2PrimCheckOpti
 
   report.status = any_fatal ? Status::fatal : Status::ok;
   return report;
+}
+
+Con2PrimReport check_con2prim(const EntropyEOS &adapter, const Con2PrimCheckOptions &opts) {
+  return check_con2prim_impl(adapter, opts);
+}
+
+Con2PrimReport check_con2prim(const FreeEnergyEOS &adapter, const Con2PrimCheckOptions &opts) {
+  return check_con2prim_impl(adapter, opts);
 }
 
 bool con2prim_needs_attention(const Con2PrimReport &report) {
@@ -910,7 +926,7 @@ void Con2PrimReport::print(std::ostream &os) const {
   // counter means, so the report can be read without the header at hand).
   os << "\npolicy: " << (policy_ran ? "ran" : "skipped");
   if (policy_ran) {
-    os << " rho_atm=" << std::scientific << std::setprecision(6) << policy_rho_atm_used
+    os << " rho_min=" << std::scientific << std::setprecision(6) << policy_rho_min_used
        << " w_cap=" << policy_w_cap_used;
   }
   os << "\n";
@@ -927,8 +943,8 @@ void Con2PrimReport::print(std::ostream &os) const {
        << " n_invalid_out=" << policy_n_invalid_out
        << " (returned state not policy-valid/finite -- must be 0)\n";
     static const char *const flag_names[n_policy_flags] = {
-        "atmosphere", "ceiling",    "s_floored", "s_ceiled",   "w_capped",
-        "rho_ceiled", "ye_clamped", "nonfinite", "rho_floored"};
+        "atmosphere", "nonfinite",  "not_converged", "rho_floored", "rho_ceiled",
+        "ye_floored", "ye_ceiled", "s_floored",     "s_ceiled",    "w_ceiled"};
     os << "policy flag counts:";
     for (size_t i = 0; i < n_policy_flags; ++i) os << " " << flag_names[i] << "=" << policy_flag_counts[i];
     os << "\n";

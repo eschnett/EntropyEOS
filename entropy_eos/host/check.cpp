@@ -148,6 +148,7 @@ struct Accum {
     r.max = max_abs;
     r.rms = n_points > 0 ? std::sqrt(sum_sq / static_cast<double>(n_points)) : 0.0;
     r.worst = topk.sorted();
+    r.n_evaluated = n_points;
     return r;
   }
 };
@@ -494,6 +495,127 @@ CheckClassResult check_cs2_vs_fd(const RawTable &table, const CheckOptions &opts
   return acc.finalize("cs2_vs_fd");
 }
 
+// --- F. Free-energy consistency (2.0.0, HANDOFF-EntropyEOS-cpp.md WP2) -----
+//
+// Two read-only diagnostics that decide whether a table can carry a
+// free-energy representation (FreeEnergyEOS), useful for the two-field
+// adapter too. Neither affects eos_test's exit code.
+//
+// first_law_bracket: for adjacent temperature points j, j+1 of a column
+// with s_{j+1} > s_j, and m_j = T_j MeV/m_B the tabulated slope d(eps)/ds,
+// the first law requires
+//     theta = (d eps/d s - m_j)/(m_{j+1} - m_j) in [0, 1].
+// Every interval counts in the denominator (one where s does not increase is
+// entropy_nonmonotone_T's business and is not a violation here); the metric
+// is how far theta lies outside [0, 1] (negative below), and the breakdown
+// is by the decade of T_j. EntropyEOSTables.jl's study/firstlaw.jl.
+//
+// free_energy_rising: per column, Phi_j = eps_j - m_j s_j and W_j = Phi_0 -
+// Phi_j; the first law makes Phi fall with T, so W >= 0. A column where W
+// dips below zero is a violation; its Loc is the highest T row at which W
+// is still negative, and the metric the dip's depth against the column's
+// whole fall, -min(W)/W_last. Breakdown by log10 rho in bins of 2.
+// study/freeenergy_columns.jl.
+void check_first_law(const RawTable &table, const CheckOptions &opts, CheckClassResult &out_bracket,
+                     CheckClassResult &out_rising) {
+  const std::vector<double> &entropy = table.field("entropy");
+  const std::vector<double> &logenergy = table.field("logenergy");
+  const double shift = table.energy_shift();
+  const double conv = MeV_to_erg / opts.m_B_g;
+  const size_t nrho = table.nrho(), ntemp = table.ntemp(), nye = table.nye();
+  std::vector<double> m(ntemp);
+  for (size_t j = 0; j < ntemp; ++j) m[j] = conv * table.temp(j);
+
+  // T decades and density bins for the breakdowns.
+  const int dlo = static_cast<int>(std::floor(table.logtemp().front()));
+  const int dhi = static_cast<int>(std::floor(table.logtemp().back()));
+  const int ndec = dhi - dlo + 1;
+  const int rlo = static_cast<int>(std::floor(table.logrho().front() / 2));
+  const int rhi = static_cast<int>(std::floor(table.logrho().back() / 2));
+  const int nrb = rhi - rlo + 1;
+
+  const int nthreads = max_threads();
+  std::vector<Accum> loc_b(nthreads, Accum(opts.worst_n)), loc_r(nthreads, Accum(opts.worst_n));
+  std::vector<std::vector<size_t>> dec_cnt(nthreads, std::vector<size_t>(ndec, 0)),
+      dec_tot(nthreads, std::vector<size_t>(ndec, 0));
+  std::vector<std::vector<size_t>> rb_cnt(nthreads, std::vector<size_t>(nrb, 0)),
+      rb_tot(nthreads, std::vector<size_t>(nrb, 0));
+
+#ifdef _OPENMP
+#pragma omp parallel for collapse(2) schedule(static)
+#endif
+  for (size_t kYe = 0; kYe < nye; ++kYe) {
+    for (size_t irho = 0; irho < nrho; ++irho) {
+      const int tid = this_thread();
+      auto eps = [&](size_t j) { return std::pow(10.0, logenergy[table.index(irho, j, kYe)]) - shift; };
+      auto sj = [&](size_t j) { return entropy[table.index(irho, j, kYe)]; };
+      for (size_t j = 0; j + 1 < ntemp; ++j) {
+        const int d = static_cast<int>(std::floor(table.logtemp()[j])) - dlo;
+        ++dec_tot[tid][d];
+        const double ds = sj(j + 1) - sj(j);
+        if (!(ds > 0)) {
+          loc_b[tid].add_violation(0.0, false, Loc{});
+          continue;
+        }
+        const double theta = ((eps(j + 1) - eps(j)) / ds - m[j]) / (m[j + 1] - m[j]);
+        const bool bad = !(theta >= 0 && theta <= 1);
+        const double metric = theta < 0 ? theta : (theta > 1 ? theta - 1 : 0.0);
+        loc_b[tid].add_violation(metric, bad, make_loc(table, irho, j, kYe, std::isfinite(metric) ? metric : 1e300));
+        if (bad) ++dec_cnt[tid][d];
+      }
+      const double phi0 = eps(0) - m[0] * sj(0);
+      double wmin = 0, wlast = 0;
+      long last_neg = -1;
+      for (size_t j = 0; j < ntemp; ++j) {
+        const double W = phi0 - (eps(j) - m[j] * sj(j));
+        if (W < wmin) wmin = W;
+        if (W < 0) last_neg = static_cast<long>(j);
+        wlast = W;
+      }
+      const int rb = static_cast<int>(std::floor(table.logrho()[irho] / 2)) - rlo;
+      ++rb_tot[tid][rb];
+      if (last_neg >= 0) {
+        const double depth = -wmin / std::max(wlast, std::numeric_limits<double>::min());
+        loc_r[tid].add_violation(depth, true,
+                                 make_loc(table, irho, static_cast<size_t>(last_neg), kYe, depth));
+        ++rb_cnt[tid][rb];
+      } else {
+        loc_r[tid].add_violation(0.0, false, Loc{});
+      }
+    }
+  }
+
+  Accum acc_b(opts.worst_n), acc_r(opts.worst_n);
+  for (int t = 0; t < nthreads; ++t) {
+    acc_b.merge_from(loc_b[t]);
+    acc_r.merge_from(loc_r[t]);
+  }
+  out_bracket = acc_b.finalize("first_law_bracket");
+  out_rising = acc_r.finalize("free_energy_rising");
+  for (int d = 0; d < ndec; ++d) {
+    CheckClassResult::Bin b;
+    std::ostringstream os;
+    os << "T in [1e" << (dlo + d) << ", 1e" << (dlo + d + 1) << ") MeV";
+    b.label = os.str();
+    for (int t = 0; t < nthreads; ++t) {
+      b.count += dec_cnt[t][d];
+      b.evaluated += dec_tot[t][d];
+    }
+    if (b.evaluated > 0) out_bracket.breakdown.push_back(b);
+  }
+  for (int r = 0; r < nrb; ++r) {
+    CheckClassResult::Bin b;
+    std::ostringstream os;
+    os << "log10 rho in [" << 2 * (rlo + r) << ", " << 2 * (rlo + r + 1) << ")";
+    b.label = os.str();
+    for (int t = 0; t < nthreads; ++t) {
+      b.count += rb_cnt[t][r];
+      b.evaluated += rb_tot[t][r];
+    }
+    if (b.evaluated > 0) out_rising.breakdown.push_back(b);
+  }
+}
+
 } // namespace
 
 CheckReport check_table(const RawTable &table, const CheckOptions &opts) {
@@ -588,6 +710,14 @@ CheckReport check_table(const RawTable &table, const CheckOptions &opts) {
     report.classes.push_back(std::move(maxwell_s_rho));
   }
 
+  // --- F. Free-energy consistency (diagnostics; 2.0.0) ----------------------
+  {
+    CheckClassResult bracket, rising;
+    check_first_law(table, opts, bracket, rising);
+    report.classes.push_back(std::move(bracket));
+    report.classes.push_back(std::move(rising));
+  }
+
   // --- E. Sound speed (report-only) -----------------------------------------
   if (table.has_field("cs2")) {
     report.classes.push_back(check_cs2_out_of_range(table, opts));
@@ -619,7 +749,15 @@ void CheckReport::print(std::ostream &os) const {
       os << " (skipped: required field not present)\n";
       continue;
     }
-    os << " max=" << std::scientific << std::setprecision(4) << c.max << " rms=" << c.rms << "\n";
+    os << " max=" << std::scientific << std::setprecision(4) << c.max << " rms=" << c.rms;
+    if (!c.breakdown.empty() && c.n_evaluated > 0) {
+      os << " evaluated=" << c.n_evaluated << " fraction=" << std::fixed << std::setprecision(4)
+         << 100.0 * static_cast<double>(c.count) / static_cast<double>(c.n_evaluated) << "%";
+    }
+    os << "\n";
+    for (const CheckClassResult::Bin &b : c.breakdown) {
+      os << "  " << b.label << ": " << b.count << " of " << b.evaluated << "\n";
+    }
     if (!c.worst.empty()) {
       os << "  worst offenders (i,j,k -> rho [g/cc], T [MeV], Ye : value):\n";
       for (const CheckClassResult::Loc &loc : c.worst) {

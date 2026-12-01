@@ -37,6 +37,7 @@
 #include "entropy_eos/core/state_policy.hpp"
 #include "entropy_eos/host/adapter_audit.hpp"
 #include "entropy_eos/host/adapter_build.hpp"
+#include "entropy_eos/host/free_energy_build.hpp"
 
 namespace eeos {
 
@@ -78,23 +79,21 @@ struct Con2PrimCheckOptions {
   // small fixed broken-state battery covering the S11 taxonomy.
   bool policy = true;
 
-  // rho_atm / w_cap for that pass. NaN means "derive it", and the derivation
-  // is deliberately tied to THIS AUDIT'S OWN SAMPLED RANGE rather than to a
-  // production default, because a threshold that sits inside the sampled
-  // range makes the false-positive measurement vacuous rather than
-  // informative:
-  //   rho_atm: half the smallest D the sampled set contains, so no valid
+  // rho_min / w_cap of that pass's ProjectionOptions (2.0.0: the two-level
+  // policy, con2prim_safe() then apply_policy() with default PolicyOptions).
+  // NaN means "derive it", and the derivation is deliberately tied to THIS
+  // AUDIT'S OWN SAMPLED RANGE rather than to a production default, because a
+  // threshold inside the sampled range makes the false-positive measurement
+  // vacuous rather than informative:
+  //   rho_min: half the smallest D the sampled set contains, so no valid
   //     sampled state can trip the atmosphere trigger. A caller-supplied
-  //     value is LOWERED to that if it is larger (and the value actually
-  //     used is reported as Con2PrimReport::policy_rho_atm_used).
-  //   w_cap: max(default_policy()'s acosh(100), w_max_sample + 0.5), so no
-  //     valid sampled state can trip the rapidity cap -- and, because
-  //     PolicyOptions::D_max/tau_max are DERIVED from w_cap (see
-  //     policy_derive_bounds()), no valid sampled state can trip those
-  //     either: cosh(w)^2 <= cosh(w_cap)^2 is exactly what makes tau_max an
-  //     upper bound. Capped at 0.9 * solver.w_max so the cap stays able to
-  //     fire at all. A caller-supplied value is RAISED to that if smaller.
-  double policy_rho_atm = std::numeric_limits<double>::quiet_NaN();
+  //     value is LOWERED to that if it is larger (the value actually used is
+  //     reported as Con2PrimReport::policy_rho_min_used).
+  //   w_cap: max(acosh(100), w_max_sample + 0.5), so no valid sampled state
+  //     can trip the rapidity cap. Capped at 0.9 * solver.w_max so the cap
+  //     stays able to fire at all. A caller-supplied value is RAISED to that
+  //     if smaller.
+  double policy_rho_min = std::numeric_limits<double>::quiet_NaN();
   double policy_w_cap = std::numeric_limits<double>::quiet_NaN();
 
   // Round-trip threshold for the battery's "is the repaired state exactly
@@ -158,7 +157,7 @@ struct Con2PrimReport {
   // still clean under con2prim_needs_attention() (see
   // tests/test_con2prim_audit.cpp's truth table).
   bool policy_ran = false;
-  double policy_rho_atm_used = 0.0, policy_w_cap_used = 0.0; // after the derivation above
+  double policy_rho_min_used = 0.0, policy_w_cap_used = 0.0; // after the derivation above
 
   // Warm-set pass: con2prim_safe() over the same states as the warm pass.
   size_t policy_n_interventions = 0; // states with policy_flags != 0 (for ANY reason)
@@ -166,7 +165,7 @@ struct Con2PrimReport {
   // Per-flag counts, index = bit - 8, i.e. in flag order
   // {atmosphere, ceiling, s_floored, s_ceiled, w_capped, rho_ceiled,
   //  ye_clamped, nonfinite, rho_floored} (core/defs.hpp).
-  static constexpr size_t n_policy_flags = 9;
+  static constexpr size_t n_policy_flags = 10;
   size_t policy_flag_counts[n_policy_flags] = {};
 
   // THE false-positive counter, and the one that drives
@@ -240,9 +239,11 @@ struct Con2PrimReport {
 //
 // M3e POLICY SECTION (opts.policy, on by default). After the warm/cold
 // passes, the SAME warm state set is run once more through
-// con2prim_safe() (core/state_policy.hpp) with a PolicyOptions built by
-// default_policy() plus the two audit-specific derivations documented on
-// Con2PrimCheckOptions::policy_rho_atm/_w_cap. Two things are measured:
+// con2prim_safe() and apply_policy() (core/state_policy.hpp) with a
+// ProjectionOptions built by default_projection() plus the two
+// audit-specific derivations documented on
+// Con2PrimCheckOptions::policy_rho_min/_w_cap, and default PolicyOptions.
+// Two things are measured:
 //
 //   1. FALSE POSITIVES. Every sampled state is valid by construction, so the
 //      layer must be transparent on it. The counter that matters is
@@ -280,6 +281,10 @@ struct Con2PrimReport {
 // round-trip/prim-space statistics, but the audit continues over the
 // remaining states.
 Con2PrimReport check_con2prim(const EntropyEOS &adapter,
+                               const Con2PrimCheckOptions &opts = Con2PrimCheckOptions());
+
+// 2.0.0: the same audit of the one-field representation.
+Con2PrimReport check_con2prim(const FreeEnergyEOS &adapter,
                                const Con2PrimCheckOptions &opts = Con2PrimCheckOptions());
 
 // True iff the report indicates something a caller should look at: any

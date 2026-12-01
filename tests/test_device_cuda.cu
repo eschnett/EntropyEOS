@@ -139,11 +139,12 @@ __global__ void con2prim_warm_kernel(eeos::EntropyEOSView eos, const eeos::Con2P
 }
 
 __global__ void con2prim_safe_kernel(eeos::EntropyEOSView eos, const eeos::Con2PrimIn *in,
-                                     eeos::Con2PrimOptions opts, eeos::PolicyOptions pol,
-                                     eeos::Con2PrimSafeOut *out, int n) {
+                                     eeos::Con2PrimOptions opts, eeos::ProjectionOptions proj,
+                                     eeos::PolicyOptions pol, eeos::Con2PrimSafeOut *out, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
-  out[i] = eeos::con2prim_safe(eos, in[i], opts, pol);
+  // 2.0.0: the two policy levels, fused in one kernel.
+  out[i] = eeos::apply_policy(eos, in[i], eeos::con2prim_safe(eos, in[i], opts, proj), proj, pol);
 }
 
 int main(int argc, char **argv) {
@@ -229,8 +230,9 @@ int main(int argc, char **argv) {
   }
 
   const eeos::Con2PrimOptions opts;
-  const eeos::PolicyOptions pol =
-      eeos::default_policy(hview, std::pow(eeos::real(10), hview.x_lo));
+  const eeos::ProjectionOptions proj =
+      eeos::default_projection(hview, std::pow(eeos::real(10), hview.x_lo));
+  const eeos::PolicyOptions pol;
 
   // --- CPU reference passes (serial, timed). --------------------------------
   std::vector<eeos::EOSPoint> pt_cpu(n);
@@ -256,7 +258,7 @@ int main(int argc, char **argv) {
   }
   {
     Timer t;
-    for (int i = 0; i < n; ++i) safe_cpu[i] = eeos::con2prim_safe(hview, cin[i], opts, pol);
+    for (int i = 0; i < n; ++i) safe_cpu[i] = eeos::apply_policy(hview, cin[i], eeos::con2prim_safe(hview, cin[i], opts, proj), proj, pol);
     t_safe_cpu = t.seconds();
   }
 
@@ -308,7 +310,7 @@ int main(int argc, char **argv) {
   const double t_warm_gpu = gpu_time(
       [&] { con2prim_warm_kernel<<<grid, block>>>(dview, cin_d, opts, s_d, w_d, u_d, warm_d, n); });
   const double t_safe_gpu = gpu_time(
-      [&] { con2prim_safe_kernel<<<grid, block>>>(dview, cin_d, opts, pol, safe_d, n); });
+      [&] { con2prim_safe_kernel<<<grid, block>>>(dview, cin_d, opts, proj, pol, safe_d, n); });
 
   std::vector<eeos::EOSPoint> pt_gpu(n);
   std::vector<eeos::Con2PrimOut> cold_gpu(n), warm_gpu(n);

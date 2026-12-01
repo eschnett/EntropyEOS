@@ -138,6 +138,14 @@ void print_usage(std::ostream &os) {
         "                      (RepairOptions::spline_safe_3d = false). On by\n"
         "                      default.\n"
         "  --no-causal-cap     skip the causal-cap stage\n"
+        "  --free-energy-monotone  2.0.0, opt-in: make the free energy\n"
+        "                      Phi = eps - T s non-increasing in T per column by\n"
+        "                      editing logenergy (RepairOptions::free_energy_monotone)\n"
+        "  --first-law-refit   2.0.0, opt-in: refit columns that violate the first-law\n"
+        "                      bracket to a concave non-increasing Phi, editing\n"
+        "                      entropy and logenergy (RepairOptions::first_law_refit)\n"
+        "  --m-B GRAMS         the table's baryon mass for those two stages (default\n"
+        "                      the amu; SRO tables use 1.67492749804e-24)\n"
         "                      (RepairOptions::causal_cap = false); the table's\n"
         "                      acausal high-density corner then passes through\n"
         "                      unchanged. On by default.\n"
@@ -191,6 +199,10 @@ struct ParsedArgs {
   bool no_spline_safe = false;
   bool no_spline_safe_3d = false;
   bool no_causal_cap = false;
+  bool free_energy_monotone = false;
+  bool first_law_refit = false;
+  bool have_m_B = false;
+  double m_B = 0.0;
   bool have_cs2_cap = false;
   double cs2_cap = 0.0;
   bool have_causal_mono_slack = false;
@@ -250,6 +262,27 @@ bool parse_args(const std::vector<std::string> &args, ParsedArgs &out) {
       out.no_spline_safe_3d = true;
     } else if (a == "--no-causal-cap") {
       out.no_causal_cap = true;
+    } else if (a == "--free-energy-monotone") {
+      out.free_energy_monotone = true;
+    } else if (a == "--first-law-refit") {
+      out.first_law_refit = true;
+    } else if (a == "--m-B") {
+      if (i + 1 >= args.size()) {
+        std::cerr << "eos_repair: option '--m-B' requires a value\n\n";
+        print_usage(std::cerr);
+        return false;
+      }
+      try {
+        out.m_B = std::stod(args[++i]);
+      } catch (const std::exception &) {
+        out.m_B = 0.0;
+      }
+      if (!(out.m_B > 0.0)) {
+        std::cerr << "eos_repair: --m-B must be a positive number of grams\n\n";
+        print_usage(std::cerr);
+        return false;
+      }
+      out.have_m_B = true;
     } else if (a == "--cs2-cap") {
       if (i + 1 >= args.size()) {
         std::cerr << "eos_repair: option '--cs2-cap' requires a value\n\n";
@@ -496,6 +529,11 @@ int main(int argc, char **argv) {
     }
     if (pa.no_causal_cap) {
       repair_opts.causal_cap = false;
+    }
+    repair_opts.free_energy_monotone = pa.free_energy_monotone;
+    repair_opts.first_law_refit = pa.first_law_refit;
+    if (pa.have_m_B) {
+      repair_opts.m_B_g = pa.m_B;
     }
     if (pa.have_cs2_cap) {
       repair_opts.cs2_cap = pa.cs2_cap;

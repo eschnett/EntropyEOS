@@ -1,7 +1,9 @@
 #include "entropy_eos/host/adapter_build.hpp"
+#include "entropy_eos/host/build_extras.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -319,20 +321,75 @@ EntropyEOSView EntropyEOS::view() const {
   v.ext_slope_floor_L = ext_slope_floor_L_;
   v.cs2_ext_cap = cs2_ext_cap_;
   v.max_iter = max_iter_;
+  v.seed = empty_seed_view();
+  if (!extras_.seed_u.empty()) {
+    v.seed.u = BsplineView3{extras_.seed_u.data(), extras_.seed_mx, extras_.seed_meta, extras_.seed_my,
+                            extras_.seed_x0, extras_.seed_hx, 0.0, extras_.seed_heta,
+                            extras_.seed_y0, extras_.seed_hy};
+    v.seed.ab = extras_.seed_ab.data();
+    v.seed.s0 = extras_.seed_s0;
+  }
+  v.s_width_min = extras_.s_width_min;
+  v.use_pencil = extras_.use_pencil ? 1 : 0;
+  v.fingerprint = extras_.fingerprint;
   return v;
 }
 
-EntropyEOSView EntropyEOS::view_with(const real *sigma_c, const real *L_c) const {
+EntropyEOSView EntropyEOS::view_with(const real *sigma_c, const real *L_c, const real *seed_u_c,
+                                     const real *seed_ab_c) const {
   EntropyEOSView v = view();
   v.sigma.c = sigma_c;
   v.L.c = L_c;
+  if (!extras_.seed_u.empty()) {
+    v.seed.u.c = seed_u_c;
+    v.seed.ab = seed_ab_c;
+  }
   return v;
+}
+
+unsigned long long table_fingerprint(const RawTable &table) {
+  unsigned long long h = 1469598103934665603ULL; // FNV-1a offset basis
+  auto mix = [&h](double x) {
+    unsigned long long bits;
+    std::memcpy(&bits, &x, sizeof bits);
+    for (int k = 0; k < 8; ++k) {
+      h ^= (bits >> (8 * k)) & 0xffULL;
+      h *= 1099511628211ULL;
+    }
+  };
+  for (const std::vector<double> *a : {&table.logrho(), &table.logtemp(), &table.ye()}) {
+    mix(static_cast<double>(a->size()));
+    for (double x : *a) mix(x);
+  }
+  if (table.has_field("logenergy")) {
+    for (double x : table.field("logenergy")) mix(x);
+  }
+  return h == 0 ? 1ULL : h;
 }
 
 namespace {
 
+// The 2.0.0 extras of a freshly fitted EntropyEOS, from its own view.
+void attach_extras(EntropyEOS &eos, const BuildOptions &opts, unsigned long long fingerprint) {
+  EntropyEOSExtras ex;
+  ex.fingerprint = fingerprint;
+  ex.use_pencil = false; // the seed is sampled from the plain cold solve
+  eos.set_extras(ex);
+  const EntropyEOSView v0 = eos.view();
+  ex.s_width_min = detail::window_width_bound(v0, v0.sigma.hx, v0.sigma.ny);
+  eos.set_extras(ex);
+  const EntropyEOSView v1 = eos.view();
+  if (opts.build_seed) detail::build_seed(v1, v1.sigma.nx, v1.sigma.nu, v1.sigma.ny, ex);
+  ex.use_pencil = opts.use_pencil;
+  eos.set_extras(std::move(ex));
+}
+
+} // namespace
+
+namespace {
+
 // build_entropy_eos() steps 1-4, on the (already trimmed) table.
-EntropyEOS build_box(const RawTable &table, const BuildOptions &opts) {
+EntropyEOS build_box(const RawTable &table, const BuildOptions &opts, unsigned long long fingerprint) {
   // --- 1. Validate (does not repair) ---------------------------------------
   const std::size_t nrho = table.nrho();
   const std::size_t ntemp = table.ntemp();
@@ -419,10 +476,12 @@ EntropyEOS build_box(const RawTable &table, const BuildOptions &opts) {
   const double u_ext_lo = u_lo - static_cast<double>(opts.ext_cells) * hu;
   const double u_ext_hi = u_hi + static_cast<double>(opts.ext_cells) * hu;
 
-  return EntropyEOS(std::move(sigma_final), std::move(L_final), kappa, m_B_star_g, opts.m_B_table_g,
-                     shift_hat, conv_t, x_lo, x_hi, u_lo, u_hi, y_lo, y_hi, x_ext_lo, x_ext_hi, u_ext_lo,
-                     u_ext_hi, opts.ext_slope_floor_sigma, opts.ext_slope_floor_L, opts.cs2_ext_cap,
-                     scan.audit, /*max_iter=*/50);
+  EntropyEOS eos(std::move(sigma_final), std::move(L_final), kappa, m_B_star_g, opts.m_B_table_g, shift_hat,
+                 conv_t, x_lo, x_hi, u_lo, u_hi, y_lo, y_hi, x_ext_lo, x_ext_hi, u_ext_lo, u_ext_hi,
+                 opts.ext_slope_floor_sigma, opts.ext_slope_floor_L, opts.cs2_ext_cap, scan.audit,
+                 /*max_iter=*/50);
+  attach_extras(eos, opts, fingerprint);
+  return eos;
 }
 
 } // namespace
@@ -432,8 +491,9 @@ EntropyEOS build_entropy_eos(const RawTable &table, const BuildOptions &opts) {
   if (opts.trim_t_hi_rows < 0) {
     throw std::runtime_error("build_entropy_eos: trim_t_hi_rows must be >= 0");
   }
+  const unsigned long long fingerprint = table_fingerprint(table);
   if (opts.trim_t_hi_rows == 0) {
-    return build_box(table, opts);
+    return build_box(table, opts, fingerprint);
   }
   const std::size_t trim = static_cast<std::size_t>(opts.trim_t_hi_rows);
   if (table.ntemp() < trim + 4) {
@@ -450,7 +510,7 @@ EntropyEOS build_entropy_eos(const RawTable &table, const BuildOptions &opts) {
   const std::vector<std::string> fields = {"entropy", "logenergy"};
   const RawTable trimmed = crop_table(table, 0, table.nrho() - 1, 0, table.ntemp() - 1 - trim, 0,
                                       table.nye() - 1, &fields);
-  return build_box(trimmed, opts);
+  return build_box(trimmed, opts, fingerprint);
 }
 
 } // namespace eeos

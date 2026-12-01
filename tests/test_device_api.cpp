@@ -55,9 +55,30 @@ TEST_CASE("sigma_coeffs()/L_coeffs() are the blobs view() points at") {
 
   // view_with over view()'s own pointers IS view(): every field, not just
   // the two it rebinds.
-  const EntropyEOSView w = eos.view_with(v.sigma.c, v.L.c);
+  CHECK(eos.seed_u_coeffs().size() == coeff_count(v.seed.u));
+  CHECK(eos.seed_u_coeffs().data() == v.seed.u.c);
+  CHECK(eos.seed_ab_coeffs().data() == v.seed.ab);
+  CHECK(eos.seed_ab_coeffs().size() ==
+        static_cast<std::size_t>(v.seed.u.nx + 2) * 2 * (v.seed.u.ny + 2));
+
+  const EntropyEOSView w = eos.view_with(v.sigma.c, v.L.c, v.seed.u.c, v.seed.ab);
   CHECK(w.sigma.c == v.sigma.c);
   CHECK(w.L.c == v.L.c);
+  CHECK(w.seed.u.c == v.seed.u.c);
+  CHECK(w.seed.ab == v.seed.ab);
+  CHECK(w.seed.u.nx == v.seed.u.nx);
+  CHECK(w.seed.u.nu == v.seed.u.nu);
+  CHECK(w.seed.u.ny == v.seed.u.ny);
+  CHECK(w.seed.u.x0 == v.seed.u.x0);
+  CHECK(w.seed.u.hx == v.seed.u.hx);
+  CHECK(w.seed.u.u0 == v.seed.u.u0);
+  CHECK(w.seed.u.hu == v.seed.u.hu);
+  CHECK(w.seed.u.y0 == v.seed.u.y0);
+  CHECK(w.seed.u.hy == v.seed.u.hy);
+  CHECK(w.seed.s0 == v.seed.s0);
+  CHECK(w.s_width_min == v.s_width_min);
+  CHECK(w.use_pencil == v.use_pencil);
+  CHECK(w.fingerprint == v.fingerprint);
   CHECK(w.kappa == v.kappa);
   CHECK(w.shift_hat == v.shift_hat);
   CHECK(w.conv_t == v.conv_t);
@@ -87,7 +108,10 @@ TEST_CASE("a view rebound onto copies of the blobs is bit-identical in use") {
   // rebinding, since the bytes are equal by construction.
   const std::vector<double> sigma_copy = eos.sigma_coeffs();
   const std::vector<double> L_copy = eos.L_coeffs();
-  const EntropyEOSView m = eos.view_with(sigma_copy.data(), L_copy.data());
+  const std::vector<double> seed_u_copy = eos.seed_u_coeffs();
+  const std::vector<double> seed_ab_copy = eos.seed_ab_coeffs();
+  const EntropyEOSView m =
+      eos.view_with(sigma_copy.data(), L_copy.data(), seed_u_copy.data(), seed_ab_copy.data());
 
   const Con2PrimOptions opts;
   int evaluated = 0, solved = 0;

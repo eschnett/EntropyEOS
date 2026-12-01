@@ -161,6 +161,15 @@ struct SyntheticOptions {
   // check.hpp). Off by default: every existing caller/test that only looks
   // at "logenergy"/"entropy"/"logpress" is unaffected.
   bool with_aux_fields = false;
+  // 2.0.0: add the datasets build_composition() reads -- mu_e, muhat, munu,
+  // Xn, Xp, Xa, Xh, Xl, Abar, Zbar (replacing the auxiliary mu_e). Not
+  // physics: each is multilinear in (a, b, c), the table's (log10 rho,
+  // log10 T, Ye) mapped onto [0, 1], so trilinear interpolation reproduces
+  // them exactly anywhere in the box:
+  //   mu_e = 5 + 20a + 3b + 40c + 2abc, muhat = 2 + 30a - b + 10c (MeV)
+  //   Xn = 0.1 + 0.2a, Xp = 0.1 + 0.1b, Xa = 0.1 + 0.1c, Xl = 0.05ab,
+  //   Xh = 1 - Xn - Xp - Xa - Xl, Abar = 50 + 10a + 20c + 5ab, Zbar = 20 + 5b + 8c
+  bool with_composition = false;
 
   // Defects to apply after the core (+ aux, if enabled) fields are
   // generated. All optional (default-empty) and independent of each other;

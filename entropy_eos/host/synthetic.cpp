@@ -296,6 +296,48 @@ RawTable make_synthetic_table(const SyntheticOptions &opts) {
     table.add_field("mu_e", std::move(mu_e));
   }
 
+  // 2.0.0: the composition datasets build_composition() reads (see
+  // SyntheticOptions::with_composition), replacing the auxiliary mu_e.
+  if (opts.with_composition) {
+    const size_t n = nrho * ntemp * nye;
+    std::vector<double> mu_e(n), muhat(n), munu(n), Xn(n), Xp(n), Xa(n), Xh(n), Xl(n), Abar(n), Zbar(n);
+    auto norm = [](const std::vector<double> &axis, size_t i) {
+      return (axis[i] - axis.front()) / (axis.back() - axis.front());
+    };
+    for (size_t kYe = 0; kYe < nye; ++kYe) {
+      for (size_t jT = 0; jT < ntemp; ++jT) {
+        for (size_t irho = 0; irho < nrho; ++irho) {
+          const double a = norm(logrho, irho), b = norm(logtemp, jT), c = norm(ye, kYe);
+          const size_t idx = table.index(irho, jT, kYe);
+          mu_e[idx] = 5 + 20 * a + 3 * b + 40 * c + 2 * a * b * c;
+          muhat[idx] = 2 + 30 * a - b + 10 * c;
+          munu[idx] = mu_e[idx] - muhat[idx];
+          Xn[idx] = 0.1 + 0.2 * a;
+          Xp[idx] = 0.1 + 0.1 * b;
+          Xa[idx] = 0.1 + 0.1 * c;
+          Xl[idx] = 0.05 * a * b;
+          Xh[idx] = 1 - Xn[idx] - Xp[idx] - Xa[idx] - Xl[idx];
+          Abar[idx] = 50 + 10 * a + 20 * c + 5 * a * b;
+          Zbar[idx] = 20 + 5 * b + 8 * c;
+        }
+      }
+    }
+    if (table.has_field("mu_e")) {
+      table.field("mu_e") = std::move(mu_e);
+    } else {
+      table.add_field("mu_e", std::move(mu_e));
+    }
+    table.add_field("muhat", std::move(muhat));
+    table.add_field("munu", std::move(munu));
+    table.add_field("Xn", std::move(Xn));
+    table.add_field("Xp", std::move(Xp));
+    table.add_field("Xa", std::move(Xa));
+    table.add_field("Xh", std::move(Xh));
+    table.add_field("Xl", std::move(Xl));
+    table.add_field("Abar", std::move(Abar));
+    table.add_field("Zbar", std::move(Zbar));
+  }
+
   // Defect pipeline, fixed order (see make_synthetic_table()'s doc comment):
   // flatten, wiggle, offset, stiffen, seam, seed, setvalue (setvalue last so
   // a planted Inf/NaN cannot be perturbed by anything after it).

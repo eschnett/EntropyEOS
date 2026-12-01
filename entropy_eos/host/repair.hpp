@@ -87,6 +87,7 @@
 
 #include "entropy_eos/core/defs.hpp"
 #include "entropy_eos/host/table.hpp"
+#include "entropy_eos/host/units.hpp"
 
 namespace eeos {
 
@@ -307,6 +308,34 @@ struct RepairOptions {
   // [b + 1, b + F]) the two quadratic least-squares fits use. Must be >= 3
   // (a quadratic) and >= seam_halfwidth (the fits must cover the window).
   int seam_fit_cells = 8;
+
+  // --- 2.0.0 free-energy consistency stages (HANDOFF WP5; opt-in) --------
+  //
+  // Both run last, after the causal cap, and act per (rho, Ye) column on the
+  // free energy Phi_j = eps_j - m_j s_j, m_j = T_j MeV/m_B (check_table()'s
+  // first_law_bracket / free_energy_rising diagnostics; eos-free-energy.md
+  // S5 has the measurements). Off by default: they edit a table that the
+  // two-field adapter does not need edited.
+  //
+  // free_energy_monotone (treatment 1): where Phi rises with T by more than
+  // rounding, project the column's Phi onto non-increasing sequences
+  // (pool-adjacent-violators) and write back eps := Phi' + m s, i.e. an edit
+  // of "logenergy" alone. Removes free_energy_rising; leaves the first-law
+  // bracket as it is.
+  bool free_energy_monotone = false;
+
+  // first_law_refit (treatment 2): where a column violates the first-law
+  // bracket or Phi rises, refit it to a concave, non-increasing Phi (PAVA on
+  // the interval slopes g_j = dPhi/dm, weighted by dm, then g <= 0 and
+  // strictly decreasing), offset to the column's own Phi in the least-squares
+  // sense, and move each node's entropy the least amount into
+  // [-g_{j-1}, -g_j]; eps := Phi' + m s'. Then the bracket holds exactly at
+  // every interval: a physics edit of "entropy" and "logenergy" together.
+  bool first_law_refit = false;
+
+  // The baryon mass both stages use for m_j (the table's convention, as
+  // BuildOptions::m_B_table_g).
+  double m_B_g = m_amu_g;
 };
 
 // One value changed by repair_table(), identified by field and grid index.
@@ -551,6 +580,18 @@ struct RepairResult {
     double logpress_max_abs_change = 0.0;
   };
   SeamBlendSummary seam_blend;
+
+  // 2.0.0: the free-energy consistency stages (RepairOptions::
+  // free_energy_monotone / first_law_refit).
+  struct FreeEnergySummary {
+    bool ran_monotone = false, ran_refit = false;
+    size_t columns_monotone = 0, columns_refit = 0; // columns edited by each
+    // Before and after both stages, over the whole table (check_table()'s
+    // definitions): intervals with theta outside [0, 1], columns where Phi rises.
+    size_t bracket_before = 0, bracket_after = 0;
+    size_t rising_before = 0, rising_after = 0;
+  };
+  FreeEnergySummary free_energy;
 
   // Human-readable summary (status, then the seam-blend stage's block if it
   // ran, then one block per field, then the causal-cap stage's block if it

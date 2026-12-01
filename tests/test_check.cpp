@@ -294,3 +294,36 @@ TEST_CASE("check_table: print() on a fatal report does not throw") {
   CHECK_NOTHROW(report.print(oss));
   CHECK(oss.str().find("fatal") != std::string::npos);
 }
+
+// 2.0.0 (HANDOFF WP2): the two free-energy-consistency diagnostics. The
+// clean synthetic gas obeys the first law exactly and reports neither; the
+// dirty preset's planted defects trigger both -- its entropy wiggle and
+// logenergy plateau break the first-law bracket, and its negative-entropy
+// corner (the OffsetDefect on 4 x 3 x 3 nodes) makes the free energy rise
+// with T in exactly those 4 x 3 columns.
+TEST_CASE("first_law_bracket and free_energy_rising") {
+  auto find = [](const eeos::CheckReport &r, const std::string &name) -> const eeos::CheckClassResult * {
+    for (const eeos::CheckClassResult &c : r.classes)
+      if (c.name == name) return &c;
+    return nullptr;
+  };
+  const eeos::RawTable clean = eeos::make_synthetic_table(eeos::SyntheticOptions());
+  const eeos::CheckReport rc = eeos::check_table(clean);
+  REQUIRE(find(rc, "first_law_bracket") != nullptr);
+  REQUIRE(find(rc, "free_energy_rising") != nullptr);
+  CHECK(find(rc, "first_law_bracket")->count == 0);
+  CHECK(find(rc, "first_law_bracket")->n_evaluated == (clean.ntemp() - 1) * clean.nrho() * clean.nye());
+  CHECK(find(rc, "free_energy_rising")->count == 0);
+  CHECK(find(rc, "free_energy_rising")->n_evaluated == clean.nrho() * clean.nye());
+
+  const eeos::RawTable dirty = eeos::make_synthetic_table(eeos::dirty_synthetic_options());
+  const eeos::CheckReport rd = eeos::check_table(dirty);
+  const eeos::CheckClassResult *b = find(rd, "first_law_bracket");
+  const eeos::CheckClassResult *r = find(rd, "free_energy_rising");
+  CHECK(b->count > 0);
+  CHECK(r->count == 12);
+  for (const auto &loc : r->worst) CHECK(loc.irho <= 3);
+  size_t sum = 0;
+  for (const auto &bin : b->breakdown) sum += bin.count;
+  CHECK(sum == b->count);
+}

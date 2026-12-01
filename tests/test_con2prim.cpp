@@ -180,8 +180,13 @@ TEST_CASE("prim2con: cancellation-free tau matches E-D (naive) at moderate w, "
       const double B2 = b2q(sampler.rng);
       const double cos_vB = cq(sampler.rng);
 
-      const EOSPoint pt = view.evaluate(rho, s, ye, nan_guess());
-      const Prim2ConOut out = eeos::prim2con(view, rho, s, ye, w, B2, cos_vB, pt.u_solved);
+      // The point prim2con itself evaluates: the same warm start. (2.0.0: a
+      // warm start goes through the WP1 pencil, whose root differs from the
+      // cold solve's by the solve's own tolerance; on this cold edge, where
+      // sigma_u is tiny, that moves U at the 1e-12 level.)
+      const EOSPoint pt0 = view.evaluate(rho, s, ye, nan_guess());
+      const EOSPoint pt = view.evaluate(rho, s, ye, pt0.u_solved);
+      const Prim2ConOut out = eeos::prim2con(view, rho, s, ye, w, B2, cos_vB, pt0.u_solved);
 
       CHECK(std::isfinite(out.tau));
       CHECK(out.tau > 0.0);
@@ -866,7 +871,7 @@ TEST_CASE("con2prim: M3d cold seed lands within 20% of the true (s, w) on magnet
     const double ye_rec = truth.D_Y / truth.D;
     const eeos::detail::ColdSeed seed =
         eeos::detail::c2p_cold_seed(view, truth.D, truth.tau, ye_rec, truth.S_par, truth.S_perp, truth.B2,
-                                     copts.w_max, copts.seed_passes, copts.seed_s_iters);
+                                     0.0, copts.w_max, copts.seed_passes, copts.seed_s_iters);
 
     CHECK(std::isfinite(seed.s));
     CHECK(std::isfinite(seed.w));
@@ -1003,7 +1008,7 @@ double scan_g(const EntropyEOSView &view, const Con2PrimIn &cin, double ye, cons
               double s, double w_seed, double u_seed) {
   int it = 0;
   const auto r = eeos::detail::c2p_inner_solve_w(view, cin.D, cin.tau, ye, cin.S_par, cin.S_perp, cin.B2, s,
-                                                  o.w_max, o.tau_floor_rel, w_seed, u_seed, o.max_iter_1d,
+                                                  0.0, o.w_max, o.tau_floor_rel, w_seed, u_seed, o.max_iter_1d,
                                                   o.tol, it);
   return r.f2;
 }
@@ -1047,7 +1052,7 @@ double old_window_bracket_width(const EntropyEOSView &view, const Con2PrimIn &ci
   for (size_t i = 0; i < s_cand.size(); ++i) {
     int it = 0;
     const auto r = eeos::detail::c2p_inner_solve_w(view, cin.D, cin.tau, ye, cin.S_par, cin.S_perp, cin.B2,
-                                                    s_cand[i], o.w_max, o.tau_floor_rel, w_seed, u_seed,
+                                                    s_cand[i], 0.0, o.w_max, o.tau_floor_rel, w_seed, u_seed,
                                                     o.max_iter_1d, o.tol, it);
     g_cand[i] = r.f2;
     w_seed = r.w;
@@ -1127,7 +1132,7 @@ TEST_CASE("con2prim: M3h geometric relative scan window brackets a root at a kno
       const double s_in = s / (1.0 + offsets[j]); // root sits at ~+offset relative to the anchor
       ++n_cases;
       const auto scan = eeos::detail::c2p_bracket_scan(view, cin.D, cin.tau, ye_rec, cin.S_par, cin.S_perp,
-                                                        cin.B2, copts.w_max, copts.tau_floor_rel,
+                                                        cin.B2, 0.0, copts.w_max, copts.tau_floor_rel,
                                                         copts.bracket_scan, s_in, w, w, pt0.u_solved,
                                                         copts.max_iter_1d, copts.tol);
       REQUIRE(scan.bracketed);
@@ -1310,10 +1315,10 @@ TEST_CASE("con2prim: M3h best-iterate handoff -- a forced Newton exhaustion anch
     // bracket the true root; the last-iterate anchor is allowed to fail, and
     // the count of times it does is the size of the effect.
     const auto scan_best = eeos::detail::c2p_bracket_scan(
-        view, cin.D, cin.tau, ye_rec, cin.S_par, cin.S_perp, cin.B2, copts.w_max, copts.tau_floor_rel,
+        view, cin.D, cin.tau, ye_rec, cin.S_par, cin.S_perp, cin.B2, 0.0, copts.w_max, copts.tau_floor_rel,
         copts.bracket_scan, tr.best.s, tr.best.w, tr.best.w, tr.best.pt.u_solved, copts.max_iter_1d, copts.tol);
     const auto scan_last = eeos::detail::c2p_bracket_scan(
-        view, cin.D, cin.tau, ye_rec, cin.S_par, cin.S_perp, cin.B2, copts.w_max, copts.tau_floor_rel,
+        view, cin.D, cin.tau, ye_rec, cin.S_par, cin.S_perp, cin.B2, 0.0, copts.w_max, copts.tau_floor_rel,
         copts.bracket_scan, tr.last.s, tr.last.w, tr.last.w, tr.last.pt.u_solved, copts.max_iter_1d, copts.tol);
 
     CHECK(scan_best.bracketed);
