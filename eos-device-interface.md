@@ -1,10 +1,21 @@
 # The device interface: CUDA, AMD (HIP), and Intel (SYCL) GPUs (M4)
 
-Draft v0.1, August 28, 2026. Companion to CODE.md's "Layout" ("Rules that keep
+Draft v0.1, August 28, 2026; updated for 2.0.0 on December 1, 2026 (§4a, §4c, §8,
+§9). Companion to CODE.md's "Layout" ("Rules that keep
 the CUDA port honest") and "Environment" sections, whose ground rules this
 design inherits, and to RELATED.md §6 (performance portability and the GPU
 path), whose prior art it leans on. The milestone text this implements —
 amended below in §8 — is CODE.md's M4.
+
+**2.0.0 in brief.** The contract below is unchanged in kind and grew in size: a
+built `EntropyEOS` now exports four coefficient blobs (the two fitted fields and
+the temperature seed's two), so `view_with()` takes four pointers; two new
+device-side objects, the free-energy view and the composition, get the same
+treatment; and every mirror class is built on one move-only buffer class per
+vendor (§4c). `core/` gained the two-stage con2prim and policy functions
+(`*_start`/`*_finish`, `con2prim-entropy-rapidity.md` §9.2), meant to run as two
+kernels with compaction between them. None of the 2.0.0 device code has run on a
+GPU yet (§9).
 
 **Design in one paragraph.** The product of M4 is not a GPU runtime; it is the
 guarantee that `entropy_eos/core/` compiles under nvcc, hipcc, and icpx `-fsycl`,
@@ -136,6 +147,27 @@ value needs no interop layer. The same contract also covers exotic cases
 copy). `view_with(view().sigma.c, view().L.c)` is `view()` — asserted
 bit-identically in `tests/test_device_api.cpp`.
 
+**Since 2.0.0** the view also points at the cold-start temperature seed
+(`SeedView`, CODE.md "M5a"): a 3-D coefficient blob and a 2-D one holding its
+two window planes, about 7% of the table's coefficient memory. The contract is
+the same with four blobs:
+
+```cpp
+const std::vector<double> &sigma_coeffs() const;
+const std::vector<double> &L_coeffs() const;
+const std::vector<double> &seed_u_coeffs() const;   // empty: built without a seed
+const std::vector<double> &seed_ab_coeffs() const;
+EntropyEOSView view_with(const real *sigma_c, const real *L_c,
+                         const real *seed_u_c, const real *seed_ab_c) const;
+```
+
+`view_with(v.sigma.c, v.L.c, v.seed.u.c, v.seed.ab)` for `v = view()` is `view()`.
+An empty seed blob gives a null pointer and an empty seed, which predicts
+nothing; the solve then starts from its bracket's secant as in 1.x. This is a
+signature change (a 1.x two-pointer call does not compile), listed with the other
+breaking changes in CODE.md "M5c". The view also carries `s_width_min`,
+`use_pencil` and `fingerprint`, all scalars.
+
 ### 4b. Vendor RAII mirrors (opt-in convenience)
 
 New directory `entropy_eos/device/`, header-only, one class per vendor with
@@ -163,6 +195,34 @@ particular is avoided because it would shadow `::sycl`):
   context; the ctor `wait()`s so the view is usable on any queue of that
   context), and allocation failure is a null return, turned into the same
   `std::runtime_error`.
+
+### 4c. The 2.0.0 mirrors
+
+Three device-side objects exist since 2.0.0, each with a host owner that exports
+its blobs and a `view_with()` that rebinds a view onto copies of them:
+
+| object | host owner | blobs | `view_with` |
+|---|---|---|---|
+| `EntropyEOSView` (default) | `EntropyEOS` | `sigma_coeffs`, `L_coeffs`, `seed_u_coeffs`, `seed_ab_coeffs` | 4 pointers (§4a) |
+| `FreeEnergyEOSView` (opt-in, `eos-free-energy.md`) | `FreeEnergyEOS` | `phi_coeffs`, `seed_u_coeffs`, `seed_ab_coeffs` | 3 pointers |
+| `CompositionView` (opt-in, CODE.md "M5e") | `CompositionTable` | `coeffs` (9 fields interleaved per node) | 1 pointer |
+
+The free-energy view needs half the coefficient memory of the two-field one; the
+composition is large (nine fields per node, 180 MB on DD2, 300 MB on SRO) and
+carried only by a code that asks for it.
+
+Each vendor header now has one move-only buffer class, `detail::CudaBuffer` /
+`HipBuffer` / `SyclBuffer` (one device copy of one blob; an empty host vector
+gives a null pointer and no allocation; a failed allocation or copy throws with
+the runtime's error string and the blob's name), and one mirror class per
+object built from buffers: `CudaEntropyEOS`, `CudaFreeEnergyEOS`,
+`CudaComposition` (and the `Hip*`, `Sycl*` counterparts; the SYCL ones take a
+queue). Since each buffer frees itself, a failed upload in a constructor frees
+the blobs uploaded before it without hand-written cleanup — the 1.x "free the
+first blob if the second upload fails" rule, generalized. `mirror_hip.hpp`
+remains the CI-checked rename of `mirror_cuda.hpp` (§5). A composition and an
+EOS built from different tables are told apart on the device as on the host:
+`matches(cv, eos)` compares the views' table fingerprints.
 
 ## 5. Why the untested backends can be trusted
 
@@ -256,9 +316,17 @@ The `.cu` extension keeps it invisible to the `tests/test_*.cpp` wildcard, so
   work (6–12× more spline samples for the T-solve), so any future design must
   bring an H200 measurement, not an argument. CODE.md's M4 line is amended
   accordingly (compile + mirror + validation; fixed-iteration split out).
-- **`real = float`** — a GPU float path needs its own accuracy study first
+- ~~**`real = float`** — a GPU float path needs its own accuracy study first
   (con2prim's 1e-12 tolerances are meaningless in float). Seam: the single
-  `eeos::real` typedef; nothing in M4 hard-codes `double`.
+  `eeos::real` typedef; nothing in M4 hard-codes `double`.~~ **Dropped** for
+  2.0.0 (CODE.md "Open decisions" 7): `eeos::real` stays `double`, and the
+  mirrors `static_assert` it. EntropyEOS.jl, which does run in Float32, found
+  that the coefficients of log₁₀(ε + shift) hold cold, dense matter's thermal
+  energy as a 10⁻⁹ variation, below single precision.
+- **Two-kernel con2prim** — the library provides the two stages
+  (`con2prim-entropy-rapidity.md` §9.2), not the compaction between them, which
+  is the consumer's (stream compaction with its framework's primitive);
+  `tests/test_device_cuda.cu` still runs the fused functions.
 - **NQT / log2 transcendentals** (RELATED.md §6) — accuracy study first.
   Seam: the `log10`/`pow` call sites in the cell mapping and chain rule; a
   `defs.hpp` shim can interpose without API change.
@@ -290,3 +358,53 @@ The `.cu` extension keeps it invisible to the `tests/test_*.cpp` wildcard, so
 - **M4d:** the HIP rename check runs in CI; kernels sit at 168 (evaluate) and
   255 + 2.5–4.4 KB stack (con2prim) registers per thread — recorded, not
   tuned (§7).
+
+**2.0.0 (December 1, 2026).** On the host, `tests/test_device_api.cpp` (in CI)
+asserts that views rebound onto host-side copies of the blobs are bit-identical
+in use, now with the seed blobs. The device sources (`core/` with the 2.0.0
+additions, the three mirror headers) were syntax-checked against a stub
+`cuda_runtime.h` only. `tests/test_device_cuda.cu` was extended for 2.0.0: its
+`con2prim_safe` kernel runs `apply_policy` on `con2prim_safe` with
+`ProjectionOptions`, the M4 suite runs a second time on `FreeEnergyEOSView`
+(`CudaFreeEnergyEOS`), each representation gated against its own host results,
+and a `composition_kernel` on `CudaComposition` is gated against the host
+(trilinear, so only libm's `log10` differs: 1e-9·(1 + |cpu|) per field, mass
+fractions in [0, 1]). It still runs the fused con2prim functions, not the two
+stages.
+
+**Measured on Symmetry** (2026-12-01/02; H200 sm_90, nvcc 13.2; host side gcc 11.4 +
+OpenMP on EPYC 7532/7543 nodes). First at commit b6269a2 (before the M5g cap gate and
+the default first-law refit; job on `h200preq`), then again with the final 2.0.0 sources
+and the regenerated repaired tables (job 622897 on `h200debugq`). `core/` and the three
+mirrors compiled with no errors, warnings or edits both times: no device-portability fix
+was needed. Every gate passes on the synthetic table, LS220 repaired and DD2 repaired,
+for both views: failure-rate parity (two-field cold failures CPU 0 / 10 / 0, GPU
+0 / 11 / 0; free-energy CPU 0 / 12,453 / 29,194, GPU 0 / 12,452 / 29,154; warm 0
+everywhere), round-trip distributions as on the host (warm ≤ 4.6e-16), and 0
+non-finite `con2prim_safe` outputs. Between the two runs only the synthetic table's
+extreme cold tail moved (the u-high band change) and the real tables' numbers by the
+regenerated tables' few-digit shifts; throughput is the same within noise. Final run,
+Throughput in M states/s (M4c in brackets):
+
+| table | view | evaluate | warm | cold | safe |
+|---|---|---|---|---|---|
+| synthetic | two-field | 946 [509] | 411 [261] | 73.0 [2.8] | 10.3 |
+| LS220 | two-field | 1056 [381] | 882 [529] | 2.1 [0.6] | 1.6 |
+| DD2 | two-field | 1005 | 859 | 1.3 | 1.1 |
+| synthetic | free energy | 1181 | 575 | 92 | 10.9 |
+| LS220 | free energy | 1055 | 1159 | 0.9 | 0.8 |
+| DD2 | free energy | 382 | 1121 | 0.8 | 0.6 |
+
+The seeded, confined solver of 2.0.0 is what lifts cold con2prim by 3.5× (LS220) to
+27× (synthetic). The free-energy view's slow DD2 `evaluate` (2.6× the two-field one)
+and its cold-solve failures (LS220 12,453 and DD2 29,194 of 2²⁰ states on the CPU, against
+10 and 0 for the two-field view; warm 0 for both) are host properties, reproduced on the CPU
+(`eos-free-energy.md` §7), not device defects. The composition kernel agrees with the
+host to 3e-12 relative, with the same NaN pattern and every mass fraction in [0, 1],
+at 3,100–4,300 M points/s (680–990× one core). The cost is compile time: the extended
+harness takes ~63 min to compile (~43 min without the free-energy and composition
+passes; ptxas peaks at ~13 GB), against ~7 min for M4's.
+
+Still open: register and stack figures of the con2prim kernels, and the two-stage
+con2prim with compaction against the fused kernel (EntropyEOS.jl measured 1.8–2.7× on
+cold solves); the harness still runs the fused functions.

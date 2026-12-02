@@ -1,8 +1,17 @@
 # Code design
 
-Draft v0.2, August 24, 2026. Iterated from v0.1. Companion to
-`con2prim-entropy-rapidity.md` (physics) and `eos-adapter-F-to-U.md` (adapter design;
-its §10 audit list and §11 API are implemented here). Items marked **[decide]** are open.
+Draft v0.2, August 24, 2026. Iterated from v0.1; updated for 2.0.0 on December 1, 2026.
+Companion to `con2prim-entropy-rapidity.md` (physics; §11 the state policy),
+`eos-adapter-F-to-U.md` (adapter design; its §10 audit list and §11 API are implemented
+here) and `eos-free-energy.md` (the opt-in one-field view, M5d). Items marked
+**[decide]** are open.
+
+Much of 2.0.0 (M5a–M5e) is ported from EntropyEOS.jl (`~/src/jl/EntropyEOS`), the Julia
+translation of this library, which had moved ahead of it between 1.1.0 and 1.3.0. Where
+this document quotes numbers measured in Julia, it says so; the design notes there
+("State policy", "β-equilibrium", "Composition", "Discipline in `core/`", "Deliberate
+deviations from the C++") describe the same designs at greater length. Their
+"deviations" are, since 2.0.0, features of the C++ as well.
 
 ## Environment
 
@@ -30,8 +39,11 @@ its §10 audit list and §11 API are implemented here). Items marked **[decide]*
 - **HDF5 is the only external dependency**, confined to the `io_*` translation units.
   Consumers that don't do table I/O themselves (e.g. a GRMHD code embedding only the
   adapter + con2prim) need no HDF5.
-- Precision: `double` throughout (`eeos::real` typedef in `defs.hpp`); revisit `float`
-  variants for the GPU port.
+- Precision: `double` throughout (`eeos::real` typedef in `defs.hpp`). A `float` variant
+  was considered for the GPU port and is not planned (decided for 2.0.0, "Open
+  decisions" 7): EntropyEOS.jl measured that single precision cannot resolve the thermal
+  energy in cold, dense matter (the coefficients of log₁₀(ε + shift) hold it as a 10⁻⁹
+  variation), so a float path would need a different representation first.
 - Error handling: host-side build/repair/I-O code may throw; `core/` never throws,
   never allocates — errors are status flags in return structs (device-compatible).
 
@@ -39,8 +51,9 @@ its §10 audit list and §11 API are implemented here). Items marked **[decide]*
 
 Semantic versioning, recorded in the source; the `main` branch carries the history (no
 git tags). **1.0.0** was the first release: M1–M4 complete and measured (see
-"Milestones"), the API below stable under the contract in this section. The current
-version is **1.3.0**.
+"Milestones"), the API below stable under the contract in this section. **2.0.0** is the
+first MAJOR bump (milestone M5; the list of breaking changes is under M5c). The current
+version is **2.0.0**.
 
 ### Mechanism
 
@@ -71,7 +84,7 @@ Two things sit on top of it:
   (b) (`make install PREFIX=…`, see "Environment"), where headers and the archive are two
   separately installed artifacts and a stale archive under an updated include tree links
   silently. Mode (a) (copied source) cannot drift and pays nothing for the check. The
-  archive also carries an `@(#)entropy_eos-1.3.0` ident string, so
+  archive also carries an `@(#)entropy_eos-2.0.0` ident string, so
   `strings libentropy_eos.a | grep entropy_eos-` identifies a binary whose provenance is
   otherwise lost.
 - `--version` on every tool (`eos_repair`, `eos_test`, `eos_crop`), answered before
@@ -134,22 +147,31 @@ meaningless. Instead:
 
 ```
 EntropyEOS/
-  CODE.md  con2prim-entropy-rapidity.md  eos-adapter-F-to-U.md
+  CODE.md  con2prim-entropy-rapidity.md  eos-adapter-F-to-U.md  eos-free-energy.md  …
   Makefile                     # trivial: HDF5_DIR variable; tools, tests, lib, install
   entropy_eos/
     entropy_eos.hpp            # umbrella header
     core/                      # header-only, device-ready (the CUDA boundary)
-      defs.hpp                 #   real, EEOS_HOST_DEVICE macro, flag bits, status enums
+      defs.hpp                 #   real, EEOS_HOST_DEVICE macro, flag bits, nan_real(), kFaceSlack
       version.hpp              #   EEOS_VERSION* macros, eeos::version* (see "Versioning")
       bspline_eval.hpp         #   tensor-product cubic B-spline evaluation, derivs ≤ 2nd
-      adapter_eval.hpp         #   EntropyEOSView, EOSPoint, evaluate(), srange()
-      prim2con.hpp             #   rapidity-form prim2con                    (M3)
-      con2prim.hpp             #   2×2 Newton + nested 1D fallback           (M3)
+                               #   (bspline_eval3_d3: ≤ 3rd, for the free-energy seams, M5d)
+      adapter_eval.hpp         #   EntropyEOSView, EOSPoint, evaluate(), srange(); the
+                               #   generic T-solve solve_u(), WP1 pencil, SeedView (M5a),
+                               #   two_field_point() (the chain rule, shared with M5d)
+      free_energy_eval.hpp     #   FreeEnergyEOSView: one fitted Φ (M5d, opt-in)
+      analytic_eos.hpp         #   IdealGasEOS, HybridEOS; lists the EOS interface (M5b)
+      composition_eval.hpp     #   CompositionView, composition(): trilinear μ, X, Ā, Z̄ (M5e)
+      prim2con.hpp             #   rapidity-form prim2con, templated on the EOS  (M3, M5b)
+      con2prim.hpp             #   2×2 Newton + nested 1D fallback; con2prim_start/_finish (M3, M5a)
+      faces.hpp                #   the projection's face solves (M5c)
+      state_policy.hpp         #   con2prim_safe (level 1), apply_policy (level 2)    (M5c)
     device/                    # opt-in vendor RAII mirrors (M4); header-only, never
                                # included by the umbrella header or compiled into the lib
-      mirror_cuda.hpp          #   CudaEntropyEOS (tested on H200)
-      mirror_hip.hpp           #   HipEntropyEOS = mechanical cuda→hip rename, CI-checked
-      mirror_sycl.hpp          #   SyclEntropyEOS (queue-carrying ctor; core/ needs no
+      mirror_cuda.hpp          #   CudaEntropyEOS (tested on H200); 2.0.0: CudaFreeEnergyEOS,
+                               #   CudaComposition, all on one move-only CudaBuffer
+      mirror_hip.hpp           #   Hip* = mechanical cuda→hip rename, CI-checked
+      mirror_sycl.hpp          #   Sycl* (queue-carrying ctor; core/ needs no
                                #   SYCL support at all -- eos-device-interface.md §3)
     host/                      # host-only: owns memory, may use STL/exceptions
       table.hpp/.cpp           #   RawTable: axes + generic named 3D fields + attributes
@@ -157,9 +179,19 @@ EntropyEOS/
       version.hpp/.cpp         #   compiled-library version, header/binary mismatch check
       synthetic.hpp/.cpp       #   manufactured analytic EOS → RawTable (ground truth)
       check.hpp/.cpp           #   table-level diagnostics, library-first (see test harness)
-      repair.hpp/.cpp          #   seam-blend + isotonic + spline-safe + causal-cap repair, change log
+      repair.hpp/.cpp          #   seam-blend + isotonic + spline-safe + causal-cap repair, change log;
+                               #   opt-in free-energy stages (M5f)
       bspline_fit.hpp/.cpp     #   B-spline coefficient fitting (banded solves)  (M2)
-      adapter_build.hpp/.cpp   #   RawTable → EntropyEOS (fit, extend, κ, audits) (M2)
+      adapter_build.hpp/.cpp   #   RawTable → EntropyEOS (fit, extend, κ, audits) (M2);
+                               #   BuildOptions; table_fingerprint() (M5e)
+      build_extras.hpp         #   window-width bound and seed fit, shared by both builds (M5a)
+      free_energy_build.hpp/.cpp   # RawTable → FreeEnergyEOS (M5d)
+      analytic_eos.hpp/.cpp    #   validating constructors make_ideal_gas_eos/make_hybrid_eos (M5b)
+      composition_build.hpp/.cpp   # RawTable → CompositionTable; muhat_offset() (M5e)
+      beta_equilibrium.hpp/.cpp    # cold_beta_slice(), beta_equilibrium_at_* (M5e)
+      adapter_audit.hpp/.cpp   #   check_adapter() (M2c; templated over both views, M5d)
+      con2prim_audit.hpp/.cpp  #   check_con2prim() (M3b; policy section ported, M5c)
+      accuracy_audit.hpp/.cpp  #   check_accuracy(), coarsen_table(): the half-resolution protocol (M5d)
       io_stellarcollapse.hpp/.cpp  # the only files including hdf5.h
       io_compose.hpp/.cpp      #   CompOSE/MUSES backend (planned only; same interface)
   tools/
@@ -246,6 +278,8 @@ kernels — the same reason `core/` forbids it. See [`RELATED.md`](RELATED.md).
 eos_repair in.h5 out.h5 [--check-only] [--min-slope-s X] [--min-slope-loge X]
            [--no-seam-blend] [--no-spline-safe] [--no-spline-safe-3d] [--no-causal-cap]
            [--cs2-cap X] [--causal-mono-slack X] [--trim-t-hi N] [--log FILE]
+           [--no-first-law-refit] [--first-law-concave] [--free-energy-monotone]
+           [--m-B GRAMS]                                                  # 2.0.0 (M5f)
 ```
 
 Purpose: make a table satisfy the hard requirements of `eos-adapter-F-to-U.md` §8 —
@@ -277,6 +311,18 @@ Design points:
 - **Repairs act on the stored variables** (`entropy`, `logenergy`) directly:
   monotonicity of `logenergy` in T is equivalent to monotonicity of ε (log is monotone,
   the shift constant), so no unit round-trip is needed and the output stays in-format.
+- **Free-energy consistency (2.0.0, M5f)**: a last stage, after the causal cap, run under
+  a guard (`first_law_stage()`): `RepairOptions::first_law_refit` (**on by default**;
+  default form `first_law_entropy_only`: keep the energy and set each violating
+  interval's entropy step so that θ lies in [0.01, 0.99]; the concave-Φ prototype,
+  which also edits `logenergy`, is `--first-law-concave`) and the opt-in
+  `free_energy_monotone` (Φ projected onto non-increasing in T; edits `logenergy`). The
+  guard keeps a column's edit only if the earlier stages (`mono_causal_stages()`, re-run
+  on a copy) would leave it alone and no (4,4,4) monotonicity or c_s² count grows; rounds
+  repeat until one accepts nothing, which makes the whole repair a one-run fixed point.
+  `RepairOptions::m_B_g` is the baryon mass they need, so `eos_repair` is no longer
+  m_B-independent. They address `check_table()`'s two WP2 classes (below). Design and
+  measurements: `eos-free-energy.md` §8.
 - Algorithm, per (iRho, kYe) column along T (columns are independent → OpenMP):
   L2 isotonic regression (pool-adjacent-violators) on `entropy` and `logenergy`
   separately, then a strictification pass imposing the minimum slopes (PAVA leaves flat
@@ -358,7 +404,11 @@ lives here, plus in `eos_repair --check-only`):
   repair); finite-difference Maxwell/consistency metrics δ_T, δ_p against the
   `logpress` column; p > 0; stored `cs2` (if present) vs. FD-derived. Output is
   human-readable: text summary on stdout, optional CSV files for the maps (no HDF5
-  report).
+  report). 2.0.0 (M5d, HANDOFF WP2) adds two first-law classes, each with its
+  `n_evaluated` and a breakdown: `first_law_bracket` (adjacent T points whose secant
+  Δε/Δs lies outside the tabulated slopes [T_j, T_{j+1}]·MeV/m_B; by T decade) and
+  `free_energy_rising` (columns where ε − T s rises with T above its coldest value; by
+  density). They need m_B (`--m-B`). Numbers in "M5 empirical findings".
 - `--level adapter` (M2): build the adapter in memory and run the audit suite of
   `eos-adapter-F-to-U.md` §10 — spline monotonicity on a refined grid, ε_floor/κ
   report, FD-vs-analytic checks of all five U-derivatives, the U_ρs symmetry identity,
@@ -367,7 +417,19 @@ lives here, plus in `eos_repair --check-only`):
   probes, with flag statistics, warm/cold iteration histograms, and timings.
 - `--level con2prim` (M3): random-state prim2con → con2prim round trips per the parent
   document's deliverable 2 (table samples × w ∈ [0,6] × magnetization ×
-  arbitrary ∠(S,B)), accuracy/iteration/timing statistics against tolerances.
+  arbitrary ∠(S,B)), accuracy/iteration/timing statistics against tolerances, and the
+  policy section (since 2.0.0 the two levels of `con2prim-entropy-rapidity.md` §11;
+  `--rho-min` replaces 1.x's `--rho-atm`).
+- `--representation two-field|free-energy` (2.0.0) runs the adapter and con2prim levels
+  on either view; two-field is the default.
+- `--level accuracy` (2.0.0, M5d; `host/accuracy_audit`): the half-resolution protocol
+  of the EntropyEOSTables.jl studies (HANDOFF section 7), so that the C++ and Julia
+  numbers can be compared: coarsen to every other point per axis, build each scheme from
+  the coarse and the full table (both at the full build's κ), evaluate cold at
+  `--points` (default 20,000) random points inside the coarse box, report p50/p99 errors
+  of U, p, cs², U_s, T and the counts of unphysical points; the two-field view, the
+  free-energy view with both end conditions, and the free-energy view against the
+  two-field one.
 
 **Synthetic ground truth:** `host/synthetic` generates an analytic ideal-gas
 (optionally + e± + photon) table as a `RawTable` at any resolution. Unit tests use it
@@ -382,7 +444,12 @@ smooth `ρ²` energy excess making the constructed `U` superluminal over the top
 layers at every (T, Ye) (the M3f acausal corner), a ρ-column stitching seam across
 irho 13–15 in the top four T rows (the DD2/SFHo seam, 1.2.0), and planted Inf/NaN in
 auxiliary fields (LS220's cs2/gamma) — so the full detect → repair → residual-classes-persist
-narrative runs in CI.
+narrative runs in CI. Since 2.0.0 the dirty preset also plants a `LowEntropyDefect`
+(a tiny positive entropy doubling per T row, irho 22–24, kYe 6–7, jT 0–2), where the
+free energy rises with T at positive entropy as in DD2's cold matter, for the WP2 checks
+and the WP5 stages (M5d, M5f). `SyntheticOptions::with_composition` adds the
+composition datasets `build_composition()` reads, each multilinear in the table's
+coordinates so that trilinear interpolation reproduces it exactly (M5e).
 
 **Real tables are local-only.** CI never downloads or stores the
 LS220/SRO/DD2/SFHo files (~1.9 GB; Git LFS quotas and stellarcollapse.org bandwidth
@@ -605,6 +672,129 @@ construction and which are about a particular table's data:
   M3g tail (soft drift) where it is not — which is exactly this ρ ≈ 1e15 hot seam, so
   the dip described here remains there. See `eos-causal-tail.md` §9 and "M3k empirical
   findings".
+
+**M5 empirical findings — 2.0.0** (measured 2026-12-01 on this machine, `make
+CXX=g++-mp-15 OPENMP=-fopenmp`; the real tables are the `eos_repair` outputs read with
+`--no-repair`, SRO with `--m-B 1.67492749804e-24`; adapter classes from `eos_test
+--level adapter`, con2prim from `--level con2prim` at its defaults, 20,000 warm and 2,000
+cold states; "1.3.0" is the `main` tools at db2189c on the same files with the same
+options. Throughputs ran with OpenMP on a machine whose load was not controlled and are
+indicative only):
+
+- **M5a, the adapter.** Every class count of `--level adapter` is identical to 1.3.0's on
+  all six inputs (synthetic, dirty synthetic, LS220, SRO, DD2, SFHo), with two
+  exceptions. The node round trip, whose failures are cold solves landing on another
+  root: `roundtrip_T` LS220 11 → **0**, SRO 3,002 → **0**, DD2 14 → 3, SFHo 12 → 3
+  (worst 1.6–1.8 → 0.33), unchanged at 0 on the synthetic tables; and the dirty preset's
+  soak `maxiter` 1 → 2. The cold T-solve, in the 200,000-point physicality soak (mean
+  iterations): LS220 9.69 → **2.74**, SRO 9.40 → 2.68, DD2 9.34 → 2.74, SFHo 9.35 →
+  2.74, dirty 3.86 → 2.99, synthetic 2.00 → 2.00 (its cold secant is already nearly
+  exact; `tests/test_solve_ports.cpp` "the temperature seed": 218 iterations seeded or
+  not). Soak throughput 1.2–1.7 → 3.3–9.1 M evaluations/s on the real tables. The seed
+  is the cause of all three; EntropyEOS.jl measured the same seed at 8.9–9.2 → 3.2–3.3
+  iterations on uniform-in-box points (its CODE.md, "Deliberate deviations", the
+  fourth). The pencil (WP1) was not timed separately in C++; in Julia it took a warm
+  `evaluate` from 562–600 to 387–392 ns with the root unchanged to 10⁻¹⁴ in u (HANDOFF
+  WP1).
+- **M5a, con2prim.** Fallbacks (warm / cold) and failures, 1.3.0 → 2.0.0:
+
+  | | synthetic | dirty | LS220 | SRO | DD2 | SFHo |
+  |---|---|---|---|---|---|---|
+  | fallbacks, warm | 28 → 0 | 135 → 4 | 37 → 5 | 40 → 7 | 49 → 4 | 44 → 6 |
+  | fallbacks, cold | 19 → 0 | 26 → 0 | 11 → 1 | 10 → 1 | 24 → 13 | 6 → 0 |
+  | failed, warm / cold | 0/0 → 0/0 | 0/0 → 0/0 | 0/0 → 0/0 | 0/0 → 0/0 | 1/0 → 1/0 | 0/0 → 0/0 |
+  | `rt_tau` p99 | 8.6 → 8.5e-13 | 9.1 → 8.5e-13 | 9.1 → 7.9e-13 | 9.0 → 7.8e-13 | 9.0 → 8.0e-13 | 8.9 → 8.0e-13 |
+  | solves/s warm, M | 1.09 → 1.86 | 0.80 → 1.94 | 0.74 → 1.94 | 0.51 → 2.60 | 1.02 → 1.55 | 0.83 → 1.42 |
+  | solves/s cold, M | 0.20 → 0.50 | 0.11 → 0.73 | 0.10 → 0.58 | 0.06 → 0.40 | 0.10 → 0.41 | 0.12 → 0.49 |
+
+  The fallback is now a rare event on every table. The changes are not disentangled in
+  C++: the final Newton step and the two bracket-scan fixes (which together make cold
+  solves on the entropy window's edges converge, where 1.x failed 17 of 120 such states
+  at rest on the synthetic table by EntropyEOS.jl's count; `tests/test_solve_ports.cpp`
+  "cold states on the edges of the entropy window" requires all 72 of its cases to
+  converge), the confined search, and the cold seed's passes through
+  `entropy_from_energy()`. EntropyEOS.jl's per-change measurements are in its CODE.md
+  ("Deliberate deviations from the C++"). The policy battery passes on every input.
+- **M5c, the state policy.** `tests/test_state_policy.cpp` is the port of
+  EntropyEOS.jl's tests, including its `policy_violations` contract check (every face
+  flag means its face was active and the state lies on it; `policy_flags == 0` returns
+  the input bit for bit; every output is a fixed point under a warm re-solve;
+  `check_con_state` never reports a face `con2prim_safe` does not set). On 1,000 random
+  invalid states per real table, pushed off valid ones by up to four decades in D, τ and
+  S: 0 violations on LS220 and DD2 (the guarded case). The measurements behind the
+  design — uniqueness of the face roots, cold-start failures by region, the re-solve
+  excess that set `kFaceSlack = 10⁻⁷` — were made in Julia on the same five tables and
+  are in its CODE.md, "State policy".
+- **M5d, the first-law checks (WP2).** `first_law_bracket`, share of adjacent-T intervals
+  with θ outside [0, 1], full tables: LS220 16.34%, SRO 0.10%, DD2 19.74%, DD2 repaired
+  19.81%, SFHo 19.23% (the EntropyEOSTables.jl study: 16.3 / 0.10 / 19.7 / 19.7 / 19.2).
+  `free_energy_rising`, columns: DD2 28.2% (3,955 of 14,040), SRO 3.3% (852, its
+  negative-entropy corner), LS220 20.8%, SFHo 24.0%; the study counted only the
+  half-resolution tables. Clean synthetic 0 / 0; the dirty preset 1,264 intervals and 12
+  columns before its 2.0.0 `LowEntropyDefect` patch (the 12 being its negative-entropy
+  corner's, where the free energy rises legitimately); the counts with the patch are
+  part of the WP5 measurements (M5f).
+- **M5d, the free-energy view and the accuracy protocol.** `eos-free-energy.md` §6 has
+  the tables. In brief: the C++ protocol reproduces the Julia study's medians to a few
+  percent (SRO two fields p 6.8e-4 / 0.038 against 7.0e-4 / 0.040; DD2 repaired 7.2e-4 /
+  0.18 against 7.3e-4 / 0.20); with its default clamped ends the free-energy view is as
+  accurate as the two-field view at half resolution on the real tables and has no
+  U_s ≤ 0 point (two-field: 53 on SRO, 4 on DD2), its temperature is 12–18 times less
+  accurate at the median, and the two views differ by more than 10% in pressure at 627
+  of 20,000 DD2 points and 9 SRO points. Its extension bands are far worse than the
+  two-field view's on every real table, and con2prim fails on 1–16 more of 22,000
+  states per real table (DD2 the most: 5 warm and 12 cold against 1 and 0).
+- **M5e, composition and β-equilibrium.** Cold β-equilibrium Yₑ at log₁₀ ρ = 8 / 10 / 12:
+  DD2 0.453 / 0.401 / 0.169, SFHo 0.453 / 0.401 / 0.167, SRO 0.449 / 0.395 / 0.194 —
+  EntropyEOS.jl's values to the three digits it reports. Slices of 1,865 (DD2), 1,769
+  (SFHo) and 2,986 (SRO) vertices; 0, 0 and 4 phase transitions (Julia: SRO's four
+  between log ρ = 13.04 and 13.82, none on the Hempel tables). The conventions that
+  `muhat_offset()` resolves, and why μ̃ is not used for μ_ν, were measured in Julia
+  (its CODE.md, "Composition" and "β-equilibrium"); the C++ uses the same tests and
+  thresholds.
+- **GPU validation of the 2.0.0 code** (H200, nvcc 13.2; run at commit b6269a2 and
+  again on the final sources with the regenerated repaired tables): `core/` and the
+  mirrors compile unchanged and every gate of `tests/test_device_cuda.cu` passes on
+  synthetic, LS220 repaired and DD2 repaired for both views (failure-rate parity, round
+  trips, no non-finite `con2prim_safe` outputs); the composition kernel matches the host
+  to 3.3e-12. Final two-field throughput (M states/s) LS220 evaluate 1056 (M4c 381), warm
+  882 (529), cold 2.1 (0.6); synthetic cold 73.0 (2.8). The harness now takes ~1 h to
+  compile. Full table and findings: `eos-device-interface.md` §9.
+- **Large host runs on Symmetry** (EPYC 7532, 64 threads, gcc 11.4; at b6269a2):
+  `make test` 19 of 20 binaries (the twentieth was the unfinished WP5 test) and `make
+  integration` pass; on the final sources (EPYC 7543) all 20 binaries and `make
+  integration` pass. DD2 repaired, 200,000 con2prim states: two-field 0 failures (warm
+  7.15 M/s, cold 0.97 M/s, `rt_tau` max 1.3e-12); free-energy view warm 70 and cold 133
+  failures, all at T ≈ 110–142 MeV, absorbed by the policy with 0 false positives.
+  Accuracy protocol at 200,000 points on DD2 repaired: p p50/p99 two-field 7.28e-4 /
+  0.194, free energy 6.21e-4 / 0.162 (points off by more than 0.1: 4,216 / 3,473),
+  matching the 20,000-point numbers. On 2²⁰ cold states the free-energy view fails 1.2 %
+  (LS220) and 2.8 % (DD2), the two-field view 10 and 0 states.
+- **Cross-check against EntropyEOS.jl** (its `test/test_cpp_crosscheck.jl` with
+  `ENTROPYEOS_EOS_TEST` pointing at this `eos_test`, plus a point-by-point
+  `evaluate`/`con2prim` comparison, against EntropyEOS.jl 2.6.0): the two agree at
+  rounding level. The cross-check passes 196/196 (its `test/Manifest.toml` was stale,
+  so it ran in a minimal environment without the JLL). Its summary parser skips the
+  two WP2 classes (their lines end in `evaluated= fraction=`, and Julia has no such
+  classes), so those are not compared. Fitted σ and L coefficients are bitwise
+  identical on the synthetic table and DD2 repaired. `evaluate` (1000 cold and 1000
+  warm points per table): flags and iteration counts match; seedless with the pencil
+  off, 98 % of points are bitwise identical and the rest differ by ≤ 2e-13 (libm
+  `log10`/`exp10`); the default build differs by ~1e-12 (the seed's node placement and
+  `pow` vs `exp10`, plus the pencil, which Julia lacks). `con2prim` (1000 states per
+  table): outcome codes and EOS flags match; recovered primitives agree to a median of
+  1e-14…1e-13 and at worst |Δs|/max(s,1) = 8e-8, within each side's own error against
+  the true state. `con2prim_safe` + `apply_policy` (500 perturbed states per table, 12
+  kinds of invalid state): policy flags, `solved`, `result` and `policy_decides`
+  match with no exceptions; only EOS-point `ext_s_*` flags differ, on states projected
+  exactly onto an entropy face (the solved u lands one ulp either side of the box
+  edge). Composition at 2000 DD2 points is bitwise identical; the cold β-equilibrium
+  slice has the same 1865 vertices and Ye to every printed digit (0.452961, 0.400608,
+  0.168701, 0.027601 at log ρ★ = 8, 10, 12, 14). Fingerprints differ (FNV-1a vs
+  `Base.hash`); each is documented as an identity within one process only. The
+  comparison also exposed a pre-existing u-high seam defect present in both
+  implementations (synthetic table: cs² jumps from +0.09 to −0.20 across u_hi); see
+  M5g.
 
 **M3l empirical findings — `cs2_cap = 0.95` and the backstop tolerance** (1.3.0,
 measured 2026-10-26 on the four local tables plus APR-LDP, the `APRLDP_3335` table of
@@ -888,6 +1078,11 @@ commit, same seeds, same states, so every pair below is apples to apples):
   lives. Both are flagged territory only; `c_s² ≤ 0` does not endanger the §9 inner-solve
   proof, which needs `c_s² < 1`. On the real tables `extension_seam_jump` is
   **bit-identical** before and after (2.301928 / 94.58427).
+  *(Correction, 2.0.0 — M5g: the synthetic gas tripping the clamp was not the ideal gas
+  "needing" it but a wrong trigger. b/α − 1 is the tail's asymptotic c_s² only at a
+  radiation seam; the ideal gas's true asymptote is 2/3. The clamp is now gated on the
+  general asymptote, and the synthetic band's `c_s² ≤ 0` samples and the larger seam
+  jump described here are gone.)*
 - **The failure tail — the acceptance metric — at 40,000 states**
   (`eos_test --level con2prim`, before → after):
 
@@ -1264,6 +1459,24 @@ axis, one axis over.
 
 ## Milestones
 
+- **2.0.0** — December 1, 2026: the first MAJOR release (milestone M5). It brings the
+  C++ level with EntropyEOS.jl 2.6, which had moved ahead of it, and adds the opt-in
+  free-energy representation studied in EntropyEOSTables.jl (HANDOFF WP1–WP3, WP5 and
+  its section 7; WP4 is not part of it). Contents: a faster, seeded temperature solve and
+  a confined, two-stage con2prim (M5a); closed-form analytic EOSs and an EOS interface
+  that every solver and policy function is templated on (M5b); the state policy
+  redesigned in two levels (M5c); the free-energy view `FreeEnergyEOSView`, the
+  half-resolution accuracy protocol and two first-law table checks (M5d); the table's
+  composition and the cold β-equilibrium slice (M5e); and two opt-in repair stages for
+  free-energy consistency (M5f). MAJOR because flag bits, struct layouts and function
+  signatures change and the policy's semantics change (the list is under M5c). Results
+  move beyond round-off: cold solves start elsewhere and fall back far less often, and
+  con2prim no longer evaluates the EOS above the density box. What can be pinned:
+  `BuildOptions::build_seed = false` and `use_pencil = false` restore the 1.x T-solve
+  path (up to the final Newton step and the lazy bracket ends), and
+  `Con2PrimOptions::seed_passes = 3` the 1.x pass count; the confined search and the
+  policy cannot be switched back. Defaults stay on the two-field adapter, and on the 1.3.0
+  repair (the free-energy stages are off). Numbers in "M5 empirical findings".
 - **1.3.0** — October 26, 2026: the causal cap leaves no in-box `c_s² ≥ 1` on LS220,
   SRO or SFHo (M3l). Two changes, each with an option to restore the 1.2.0 behaviour:
   (1) the default **`cs2_cap` is 0.95** (was 0.99; `--cs2-cap 0.99`), because the 1% gap
@@ -1293,7 +1506,8 @@ axis, one axis over.
   unrepaired tables; (3) the **u-high tail's ratio lock**
   (`core/adapter_eval.hpp`), which stops the hot tail drifting through p ≤ 0 at seams
   whose slope ratio varies with ρ, gated off where the locked tail would not be causal;
-  (4) two **point flags**, `flag_cs2_acausal` (bit 17) and `flag_cs2_nonpositive` (bit 18),
+  (4) two **point flags**, `flag_cs2_acausal` (bit 17) and `flag_cs2_nonpositive` (bit 18;
+  bits 18 and 19 since 2.0.0, M5c),
   plus the mask `flag_cs2_out_of_range`, set by every evaluation whose returned `cs2` lies
   outside (0, 1), and `signal_cs2()`, the clamped value for characteristic speeds only.
   MINOR: new bits in previously unused positions, new options and fields, results moved
@@ -1497,6 +1711,184 @@ axis, one axis over.
     first user report. M4 complete; the fixed-iteration variants stay deferred with
     their seams documented (design doc §8), now with the M4c cold/warm split as the
     motivating measurement.
+- **M5 (2.0.0):** the EntropyEOS.jl 2.x ports and the EntropyEOSTables.jl work packages
+  (HANDOFF-EntropyEOS-cpp.md in that repository, cited as "HANDOFF"). Numbers in "M5
+  empirical findings".
+  - **M5a — the temperature solve and con2prim (HANDOFF WP1; EntropyEOS.jl 2.0–2.6):** ✅.
+    One generic safeguarded T-solve, `detail::solve_u()` in `core/adapter_eval.hpp`,
+    serves every field the library inverts (σ in `evaluate()`, L in
+    `entropy_from_energy()`, the free-energy view's σ_Φ). From a warm start it samples
+    its bracket's ends only when an iterate heads for one (*lazy ends*), and when the
+    residual test passes it still takes the Newton step the residual implies (the
+    *final Newton step*), so a warm start within the tolerance no longer leaks into U.
+    Inside the box a warm or seeded solve first runs on a **1-D pencil**: σ's
+    coefficients contracted over x and y once, six numbers covering three u-cells, an
+    iterate costing four coefficients instead of 64 (`detail::pencil_make`,
+    `pencil_solve`; `BuildOptions::use_pencil`, default on); an iterate leaving the
+    cells or meeting a non-positive slope falls back to `solve_u()`. A cold solve starts
+    from a **seed table**, `SeedView`: log₁₀ T on (x, η, Yₑ) with η the entropy's place in
+    its column's window, cubic B-splines at about half the table's resolution fitted at
+    build from the view's own cold solve (`host/build_extras.hpp`,
+    `BuildOptions::build_seed`, default on; ~7% of the coefficient memory).
+    `EntropyEOSView::entropy_from_energy()` recovers s from an energy by one T-solve on
+    L, which con2prim's cold seed now uses once per pass instead of a Newton in s with a
+    full `evaluate()` per step; with it the default `seed_passes` is 5 (was 3).
+    `s_width_bound()` (half the least width of the extended entropy window) lets
+    con2prim's Newton skip sampling the window for short steps. con2prim keeps every
+    iterate at w ≥ `w_floor` = acosh(D/ρ_max), so it **never evaluates the EOS above
+    the density box**, whose extension is acausal and supplied extra roots; it runs in
+    two stages, `con2prim_start()` (cold seed and Newton) and `con2prim_finish()` (the
+    fallback), so that a GPU caller can compact the rare states that need the second
+    (EntropyEOS.jl measured 1.8–2.7× on an H200); `con2prim()` is the two in sequence,
+    bit for bit; and the bracket scan skips pairs of equal entropy and accepts an
+    endpoint within tolerance as a bracket. `EntropyEOSView` gained `seed`,
+    `s_width_min`, `use_pencil` and `fingerprint`; `view_with()` takes the two seed
+    blobs as well (four pointers). Tests: `tests/test_solve_ports.cpp`.
+  - **M5b — analytic EOSs and the EOS interface (EntropyEOS.jl 2.x):** ✅.
+    `core/analytic_eos.hpp`: `IdealGasEOS` (Γ-law) and `HybridEOS` (a generalized
+    piecewise polytrope, O'Boyle et al. 2020, up to `kHybridMaxPieces` = 12 pieces, plus
+    a thermal ideal-gas part), closed-form potentials U(ρ, s) with no inner solve, for
+    the standard relativistic tests (shock tubes at Γ = 2, TOV stars) that no nuclear
+    table can host. Validating constructors in `host/analytic_eos.hpp` throw on
+    invalid or acausal parameters, so the kernels never check. `prim2con`, `con2prim`,
+    the state policy and the audits are templates over the EOS type; the interface
+    they call (`evaluate`, `srange`, `srange_extended`, `entropy_from_energy`,
+    `s_width_bound`, `logrho_lo/hi`, `ye_lo/hi`, `kappa_value`) is listed in
+    `core/analytic_eos.hpp`'s header. `prim2con_at()` is prim2con at an already
+    evaluated point. Tests: `tests/test_analytic_eos.cpp`.
+  - **M5c — the state policy in two levels (EntropyEOS.jl 2.0 and 2.5):** ✅. Design in
+    `con2prim-entropy-rapidity.md` §11; code in `core/state_policy.hpp` and
+    `core/faces.hpp`; tests in `tests/test_state_policy.cpp` (rewritten, a port of
+    Julia's, with its contract checker). Level 1, `con2prim_safe()`, returns the valid
+    state closest to the input by one rule per face of the valid range
+    (`ProjectionOptions`) and flags each active face; level 2, `apply_policy()`, decides
+    what a state should become (the reference replaces it by the atmosphere) and is
+    meant to be replaced by an application with its own rules. `policy_decides()` and
+    `policy_atmosphere()` give level 2's atmosphere without level 1's solve where that
+    solve would be discarded; `inside_window()` is the validity test for states an
+    application makes itself. `con2prim_safe_start/_finish` are the two stages.
+    **Breaking changes** (what a 1.x caller must change):
+    - `PolicyOptions` is split. The valid range is `ProjectionOptions{rho_min, rho_max,
+      w_cap}` (from `default_projection(eos, rho_min)`, which replaces
+      `default_policy(eos, rho_atm)`); `PolicyOptions` keeps only level 2's physics
+      (`s_atm`, `ye_atm`, `atm_trigger`, `collapse_to_atmosphere`). `rho_atm`,
+      `rho_ceiling`, `D_max`, `tau_max` and `policy_derive_bounds()` are gone: the
+      collapse ceilings on D and τ no longer exist, and a state above the density box is
+      projected onto the ρ_max face instead.
+    - `con2prim_safe(eos, in, opts, proj, …)` takes `ProjectionOptions` and never writes
+      the atmosphere; the 1.x behaviour is `apply_policy(eos, in, con2prim_safe(eos, in,
+      opts, proj), proj, pol)`.
+    - `project_prim_state(eos, ps, proj, flags_out)` returns the projected state and
+      writes the flags (1.x: in place, returning the flags); `check_prim_state` and
+      `check_con_state` take `ProjectionOptions`.
+    - The policy bits are renumbered, 8–17 contiguous, with new meanings: 8
+      `flag_pol_atmosphere` (now: level 2 replaced the state), 9 `flag_pol_nonfinite`
+      (was 15), 10 `flag_pol_not_converged` (new), 11 `flag_pol_rho_floored` (was 16),
+      12 `flag_pol_rho_ceiled` (was 13), 13/14 `flag_pol_ye_floored`/`_ceiled` (1.x had
+      one bit 14, `flag_pol_ye_clamped`, now the mask of both), 15
+      `flag_pol_s_floored` (was 10), 16 `flag_pol_s_ceiled` (was 11), 17
+      `flag_pol_w_ceiled` (was `flag_pol_w_capped`, 12). `flag_pol_ceiling` (9) is gone.
+      `flag_pol_any` is 0x3ff00 (was 0x1ff00). Code that tests the named constants
+      recompiles unchanged where the name survives; stored or hard-coded flag words do
+      not.
+    - `flag_cs2_acausal` and `flag_cs2_nonpositive` move from bits 17/18 to **18/19**,
+      above the policy group; `flag_cs2_out_of_range` follows.
+    - `EntropyEOSView` gained four members and `view_with()` two parameters (M5a);
+      `Con2PrimOptions::seed_passes` defaults to 5 (M5a); prim2con, con2prim and the
+      policy are templates (M5b), so explicit instantiations or function pointers to
+      them need a template argument.
+    - `eos_test --rho-atm` is `--rho-min`, and the con2prim report's policy section
+      prints the new flags.
+  - **M5d — the free-energy view, the accuracy protocol, the first-law checks (HANDOFF
+    WP3, section 7, WP2):** ✅. Design in `eos-free-energy.md`. `FreeEnergyEOSView`
+    (`core/free_energy_eval.hpp`) fits one field, Φ = ε̂ − T̂σ, and derives U and its
+    derivatives from it with only second derivatives of Φ (correcting
+    `eos-adapter-F-to-U.md` §9.4's "quintic" claim); u-ends clamped to the table's
+    entropy by default (`BuildOptions::phi_clamped_ends`); domain extensions derived
+    from one seam sample of Φ through the two-field tails, continuous by construction.
+    `build_free_energy_eos()` (`host/free_energy_build`), `check_adapter`/
+    `check_con2prim` overloads, `eos_test --representation free-energy`, device mirrors
+    (`eos-device-interface.md` §4c). Opt-in; the two-field view stays the default
+    (Erik's decision, "Open decisions" 7). `check_accuracy()` (`host/accuracy_audit`,
+    `eos_test --level accuracy`) reproduces the studies' half-resolution protocol.
+    `check_table()` gained `first_law_bracket` and `free_energy_rising`, with
+    `n_evaluated` and per-bin breakdowns in `CheckClassResult`. Tests:
+    `tests/test_free_energy.cpp`, `tests/test_check.cpp`.
+  - **M5e — composition and β-equilibrium (EntropyEOS.jl 2.3–2.4):** ✅.
+    `CompositionView` (`core/composition_eval.hpp`) returns μ_e, μ̂, μ_ν, X_n, X_p, X_α,
+    X_h, X_l, Ā, Z̄ at (ρ*, T, Yₑ), interpolated trilinearly on the raw table's grid (so
+    mass fractions stay in [0, 1] across phase boundaries), with the tables' differing
+    conventions resolved once at build (`build_composition()`, `muhat_offset()`: μ̂
+    always includes Q = m_n − m_p, so μ_ν = μ_e − μ̂ exactly; light clusters summed into
+    X_l; Ā, Z̄ weighted by X_h). Opt-in and separate (nine fields per node, 180 MB on
+    DD2). `table_fingerprint()` pairs a composition with the EOS built from the same
+    file (`matches()`; `build_composition()` refuses another table's EOS).
+    `cold_beta_slice()` and `beta_equilibrium_at_rho/_p/_g()`
+    (`host/beta_equilibrium`) give cold, neutrinoless β-equilibrium for initial data,
+    selected by least Gibbs energy at fixed pressure, in the fitted EOS's own p and g,
+    with phase transitions as explicit density jumps; host-only. Tests:
+    `tests/test_composition.cpp`.
+  - **M5f — repair for free-energy consistency (HANDOFF WP5):** ✅. The first-law refit
+    (treatment 2) is **on by default**; treatment 1 (`free_energy_monotone`) is opt-in.
+    Both are measured in `eos-free-energy.md` §8; the decision is Open decision 7.3.
+    *Stage by stage first.* Rounding is bounded per row, not per column (the hottest
+    rows' bound hid the cold rows' rises). Run alone after the 1.x repair on DD2
+    repaired, treatment 1 takes `free_energy_rising` 3,955 → 792 and the concave-Φ
+    refit takes `first_law_bracket` 494,978 → 39,651. That refit, however, wrecks the
+    spline-level audits the 1.x repair guarantees: DD2's (4,4,4) entropy/logenergy
+    fu-violations 8,258 / 8,794 → 1,302,560 / 1,360,568 and c_s² ≥ 1 samples 461 →
+    100,121 (LS220, SFHo, SRO and APR alike), and no table stays a fixed point.
+    Per-column first-law consistency is incompatible with spline-level causality and
+    monotonicity on the four tables whose cold matter violates the first law; moving
+    the refit earlier does not help, since the later stages break the first law again.
+    *The default, therefore:* the refit runs last under a guard (`first_law_stage()`)
+    that keeps a column's edit only if the 1.x stages (`mono_causal_stages()`, re-run on
+    a copy) would leave it alone and no audited (4,4,4) total grows; rounds repeat until
+    one accepts nothing, so the repair stays a one-run fixed point. The default refit
+    form edits only the entropy (`first_law_entropy_only`; the concave form is
+    `--first-law-concave`), because it never makes the 1.x stages re-edit and survives
+    the guard where the concave form does not (DD2: 99 columns against 45). Measured
+    with `tools/repair_tables.sh --test` on all five tables (`first_law_bracket` before
+    → after; columns refit): LS220 299,796 → 260,951 (−13 %; 2,025), SRO 209,059 →
+    195,486 (−6.5 %; 2,758), DD2 494,978 → 494,694 (−0.06 %; 99), SFHo 464,141 →
+    439,112 (−5.4 %; 706), APRLDP 182,894 → 182,339 (−0.3 %; 240); every table a fixed
+    point; every (4,4,4) and causal count equal to 1.3.0 or better (SRO entropy 3,844 →
+    3,726, c_s² ≥ 1 5,118 → 5,109); `roundtrip_T`, con2prim failures and the accuracy
+    protocol unchanged (DD2 two-field p99 0.182 → 0.182). The surviving edits sit at the
+    cold edge (DD2: 378 nodes, all below 10⁵ g/cm³ and 0.07 MeV; LS220: 2.5 % of nodes,
+    all below 0.07 MeV). Repair is ~9× slower: the guard's 3–31 checks each re-run the 1.x stages and the (4,4,4) audit (LS220 on 10 threads of the development Mac: 214 s against 24 s with `--no-first-law-refit`). Tests and integration steps that repair a real table in memory pay this too (Symmetry: `make integration` 199 → 663 s, `test_adapter` 49 → 169 s). Options keep
+    the old behaviour: `--no-first-law-refit` reproduces the 1.3.0 repair. The dirty
+    preset gained a planted `LowEntropyDefect` (Φ rising at positive entropy). Tests:
+    `tests/test_free_energy_repair.cpp`; stage-isolating tests in `test_repair`,
+    `test_causal_cap` and `integration.sh` step 11b pin the refit off.
+  - **M5g — the M3g causal cap gated on the general tail asymptote (bug fix):** ✅.
+    Found by the EntropyEOS.jl comparison (present in both implementations since M3g):
+    on the clean synthetic table `c_s²` jumped from +0.09 to −0.20 across u_hi at every
+    density. Cause: M3g's trigger b/α − 1 > `cs2_ext_cap` is the u-high tail's
+    asymptotic `c_s²` only at a radiation seam (σ ∝ 1/ρ, ε ∝ 1/ρ); at the synthetic
+    ideal-gas seam it reads 15–31 against a true asymptote of 2/3, so the cap fired at
+    every seam point and rewrote L's tail curvature (L_uu +0.037 → −17.8 at the seam).
+    Fix (`core/adapter_eval.hpp`): the cap is weighted by μ = S((c_inf − (cap − 0.1))/0.1),
+    c_inf = M3k's general asymptote k0 + j0/(ln10 (1 + k0)) of the *uncapped* tail
+    (`aeval_tail_c_inf()`, `aeval_cap_weight()`, `aeval_u_high_effective()`): full cap
+    where the tail would reach the cap, none 0.1 below it, smooth in between, full cap
+    for a NaN c_inf. The same gate feeds `entropy_from_energy()`'s L sampler, the build's
+    κ scan and both views' `u_high_tail_info()` (shared `aeval_u_high_tail_info()`).
+    Measured: synthetic seam points with the cap active 1,501 → 0,
+    `ext_u_high_cs2_nonpositive` 4,503 → 0, `extension_seam_jump` 1.36e-6 → 4.60e-7 (its
+    pre-M3g value); the u-high band's `c_s²` [−0.24, 0.013] → [0.087, 0.39], within 2.6 %
+    of exact; seam jump in `c_s²` 0.29 → 5e-10 (two-field and free-energy views alike).
+    Real tables: the cap binds at no seam point of LS220, SRO, DD2 or SFHo, and with
+    `-ffp-contract=off` every `eos_test --level adapter|con2prim` output on them is
+    identical before and after. With the default flags (g++ contracts to FMA) the
+    restructured tail arithmetic rounds differently, temperature solves that sample the
+    extended ends take paths differing at round-off, and DD2's `roundtrip_T` count moves
+    3 → 4 (one point on a flat stretch of σ, landing 2.8 % away). Tests
+    (`tests/test_adapter_tail.cpp`): the u-high band test now asserts `c_s²` > 0, error
+    against `synthetic_cs2` < 5 % and the cap inactive (it used to require the cap to
+    fire); new tests for C² across u_hi, the gate's weights, and `aeval_u_high_effective()`
+    reproducing M3g's cap exactly on a radiation seam. `tests/test_free_energy.cpp`'s
+    seam check is now absolute. EntropyEOS.jl 2.6.0 has the same defect.
 
 ## Open decisions
 
@@ -1561,3 +1953,31 @@ axis, one axis over.
    from 0.1 MeV is far worse (`ext_u_low_cs2_acausal` 286 → 8,863,
    `ext_u_low_p_nonpositive` 6,656 → 228,088), so the pockets stay accept-and-guard
    (decision 4).
+7. **The free-energy work (2.0.0)** — the owner's questions of HANDOFF section 6, with
+   Erik's answers of 2026-12-01:
+   1. *Which potential is right where a table violates the first law* (the two views
+      differ by more than 10% in pressure at 3% of DD2's points, M5d) — **open**. The
+      SRO code (`~/src/sroeos`) computes the free energy and could decide it for its own
+      tables.
+   2. *Build option, second view type, or in time the default* — **a second view type**,
+      `FreeEnergyEOSView`, opt-in; **the two-field adapter stays the default**.
+   3. *Whether the repair may edit the entropy to restore the first law* (WP5 treatment
+      2) — **yes, by default** (Erik, after the measurements: "first-law consistency wins
+      for all tables"). Where it conflicts with the spline-level monotonicity and
+      causality audits, those win (they protect the solver), so the refit runs under a
+      guard and keeps little on the cold-matter-inconsistent tables (M5f). Treatment 1
+      stays opt-in.
+      Cropping the negative-entropy corner by default: **not done**; `eos_crop` remains
+      the tool for it, and `check_table()`'s `entropy_negative` reports it.
+   4. *Whether the temperature's larger median error under the free-energy view matters*
+      to consumers of `T_F_MeV` (neutrino rates, the composition lookup) — **open**;
+      moot while the view is opt-in.
+   5. *Single precision and the device path* — **single precision dropped** (`eeos::real`
+      stays `double`; "Environment"); **device mirrors provided** for every new
+      device-side object (`eos-device-interface.md` §4c).
+   6. *Versioning* — **one MAJOR release, 2.0.0**, for everything together.
+
+   In scope for 2.0.0: WP1, WP2, WP3, WP5 (treatment 2 on by default under a guard,
+   treatment 1 opt-in) and the section 7
+   protocol. **Not in scope: WP4**, the logarithmic thermal form (`eos-free-energy.md`
+   §9). Also adopted from the handoff's "optional packages": the seed table (M5a).

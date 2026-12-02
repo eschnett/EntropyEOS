@@ -120,22 +120,23 @@ TEST_CASE("check_adapter: clean synthetic (default grid) reports zero violations
     CHECK(find_class(report, prefix + "p_nonpositive").count == 0);
     CHECK(find_class(report, prefix + "sigma_u_nonpositive").count == 0);
   }
-  // "ext_<band>_cs2_nonpositive" is REPORT-ONLY and nonzero by design on this
-  // table: the ideal gas's linear entropy makes M3g's causal clamp bind at
-  // every u_hi seam point, and the strongly negative L_uu it installs inside
-  // the single blend cell drives c_s^2 slightly negative there. Harmless --
-  // the con2prim inner-solve proof needs c_s^2 < 1, not c_s^2 > 0 -- so this
-  // is printed, not asserted (see adapter_audit.hpp's class E note).
+  // "ext_<band>_cs2_nonpositive" is REPORT-ONLY (adapter_audit.hpp's class E
+  // note: the con2prim inner-solve proof needs c_s^2 < 1, not c_s^2 > 0). On
+  // this ideal gas it used to be nonzero in the u_high band, where M3g's
+  // radiation trigger made the causal clamp bind at every seam point; since
+  // 2.0.0's gate (CODE.md M5g) the clamp stays off here and the band is
+  // physical, so u_high is asserted to be 0.
   MESSAGE("test_adapter_audit 1: ext_<band>_cs2_nonpositive counts u_low="
           << find_class(report, "ext_u_low_cs2_nonpositive").count
           << " u_high=" << find_class(report, "ext_u_high_cs2_nonpositive").count
           << " x_low=" << find_class(report, "ext_x_low_cs2_nonpositive").count
           << " x_high=" << find_class(report, "ext_x_high_cs2_nonpositive").count);
+  CHECK(find_class(report, "ext_u_high_cs2_nonpositive").count == 0);
   for (size_t b = 0; b < 4; ++b) CHECK(report.ext_band_n[b] > 0);
-  // The causal slope clamp binds everywhere on this (ideal-gas, i.e.
-  // linear-entropy) table, and never loses to the monotonicity floor.
+  // The uncapped tail's asymptote (2/3) is far below cs2_ext_cap, so the gated
+  // clamp is active at no seam point of this table.
   CHECK(report.ext_clamp_seam_n > 0);
-  CHECK(report.ext_clamp_active == report.ext_clamp_seam_n);
+  CHECK(report.ext_clamp_active == 0);
   CHECK(report.ext_clamp_floor_wins == 0);
 
   CHECK(report.maxiter_count == 0);

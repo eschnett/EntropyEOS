@@ -191,14 +191,15 @@ double scan_extended_eps_floor(const BsplineView3 &L_view, const BsplineView3 &s
         const double x = x_ext_lo + static_cast<double>(ix) * dx;
 
         // M3g causal clamp (u-high side only): b_cap = (1+cs2_ext_cap)*alpha
-        // with alpha = sigma's log-tail growth rate at the seam.
-        double b_cap = 0.0;
+        // with alpha = sigma's log-tail growth rate at the seam; its 2.0.0
+        // gate and the M3k lock take the rest of that seam's sigma data, so
+        // this scan sees exactly the field EntropyEOSView::eval_at() samples.
+        detail::SigmaUHigh sh{0.0, 0.0, 0.0, 0.0};
         if (u_above) {
           const double x_seam = std::min(std::max(x, x_lo), x_hi);
-          const double alpha = detail::aeval_sigma_u_high_alpha(sigma_view, x_seam, u_hi, y,
-                                                                 slope_floor_sigma);
-          if (alpha > 0.0) b_cap = (1.0 + cs2_ext_cap) * alpha;
+          sh = detail::aeval_sigma_u_high(sigma_view, x_seam, u_hi, y, slope_floor_sigma);
         }
+        const double b_cap = sh.alpha > 0.0 ? (1.0 + cs2_ext_cap) * sh.alpha : 0.0;
         const detail::ExtSpec spec{x_lo,
                                    x_hi,
                                    u_lo,
@@ -209,7 +210,12 @@ double scan_extended_eps_floor(const BsplineView3 &L_view, const BsplineView3 &s
                                    /*u_high_log=*/false, // sigma-only (M3g); ditto
                                    b_cap,
                                    shift_hat,
-                                   inv_c2};
+                                   inv_c2,
+                                   sh.alpha,
+                                   sh.g_xu,
+                                   sh.g_x,
+                                   sh.g_xx,
+                                   sh.alpha > 0.0 ? cs2_ext_cap : 0.0};
         const BsplineEval3 Lv = detail::aeval_extended(L_view, x, u, y, spec);
         const double eps_hat = std::pow(10.0, Lv.f) * inv_c2 - shift_hat;
         if (eps_hat < m) m = eps_hat;

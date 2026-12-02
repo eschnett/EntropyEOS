@@ -163,21 +163,8 @@ struct FreeEnergyEOSView {
     const real y = detail::aeval_clamp(ye, y_lo, y_hi);
     BsplineEval3 sb, Lb;
     detail::fe_derive_seam(bspline_eval3_d3(phi, xs, u_hi, y), That(u_hi), shift_hat, inv_c2, sb, Lb);
-    UHighTailInfo info;
-    info.alpha = detail::aeval_sigma_u_high_from(sb, phi.hu, ext_slope_floor_sigma).alpha;
-    info.b_cap = info.alpha > real(0) ? (real(1) + cs2_ext_cap) * info.alpha : real(0);
-    const detail::Track1D t =
-        detail::aeval_floor_slope(detail::Track1D{Lb.f, Lb.fu, Lb.fuu}, real(1), phi.hu, ext_slope_floor_L);
-    info.m_L_raw = detail::aeval_phase2_slope(t, real(1), phi.hu);
-    info.m_L_cap =
-        info.b_cap > real(0) ? detail::aeval_L_slope_cap(Lb.f, info.b_cap, shift_hat, inv_c2) : real(0);
-    const real E = std::pow(real(10), Lb.f) * inv_c2;
-    const real eps = E - shift_hat;
-    info.b_raw = eps > real(0) ? detail::kLn10 * info.m_L_raw * E / eps : real(0);
-    info.floor_wins = info.m_L_cap > real(0) && ext_slope_floor_L > real(0) && info.m_L_cap < ext_slope_floor_L;
-    const real hi = info.floor_wins ? ext_slope_floor_L : info.m_L_cap;
-    info.clamped = info.m_L_cap > real(0) && info.m_L_raw > hi;
-    return info;
+    return detail::aeval_u_high_tail_info(detail::aeval_sigma_u_high_from(sb, phi.hu, ext_slope_floor_sigma), Lb,
+                                          phi.hu, ext_slope_floor_L, cs2_ext_cap, shift_hat, inv_c2);
   }
 
   EEOS_HOST_DEVICE bool inside(real x, real u) const { return x >= x_lo && x <= x_hi && u >= u_lo && u <= u_hi; }

@@ -212,7 +212,10 @@ TEST_CASE("free energy: continuous across every seam; sigma increasing in the ba
                            << worst_cs2_two << ")");
   CHECK(worst_U < 1e-8);
   CHECK(worst_p < 1e-6);
-  CHECK(worst_cs2 < std::max(3 * worst_cs2_two, 1e-6));
+  // Absolute: since 2.0.0's gate on M3g's cap the two-field view is C2 at
+  // u_hi on this table too (its 0.36 jump there was that cap; ~3e-10 now).
+  CHECK(worst_cs2 < 1e-6);
+  CHECK(worst_cs2_two < 1e-6);
   CHECK(nonincreasing == 0);
 }
 

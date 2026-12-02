@@ -636,7 +636,8 @@ eeos::RawTable load_table(const ParsedArgs &pa) {
     eeos::SyntheticOptions sopts = eeos::dirty_synthetic_options();
     std::cout << "eos_test --synthetic-dirty: dirty_synthetic_options() (" << sopts.flatten.size()
               << " flatten, " << sopts.wiggle.size() << " wiggle, " << sopts.offset.size()
-              << " offset, " << sopts.stiffen.size() << " stiffen, " << sopts.seam.size()
+              << " offset, " << sopts.low_entropy.size() << " low-entropy, " << sopts.stiffen.size()
+              << " stiffen, " << sopts.seam.size()
               << " seam, " << sopts.setvalue.size() << " setvalue defect(s), aux fields "
               << (sopts.with_aux_fields ? "on" : "off") << "):\n";
     for (const eeos::FlattenDefect &d : sopts.flatten) {
@@ -652,6 +653,10 @@ eeos::RawTable load_table(const ParsedArgs &pa) {
       std::cout << "  offset " << d.field << " irho=[" << d.irho0 << "," << d.irho1 << "] kYe=["
                  << d.kYe0 << "," << d.kYe1 << "] jT=[" << d.jT0 << "," << d.jT1
                  << "] offset=" << d.offset << "\n";
+    }
+    for (const eeos::LowEntropyDefect &d : sopts.low_entropy) {
+      std::cout << "  low-entropy entropy irho=[" << d.irho0 << "," << d.irho1 << "] kYe=[" << d.kYe0 << ","
+                << d.kYe1 << "] jT=[" << d.jT0 << "," << d.jT1 << "] scale=" << d.scale << "\n";
     }
     for (const eeos::StiffenDefect &d : sopts.stiffen) {
       std::cout << "  stiffen " << d.field << " rho_c=" << d.rho_c_gcc << " alpha=" << d.alpha
@@ -755,6 +760,7 @@ int run_adapter_level(const ParsedArgs &pa) {
     if (pa.have_trim_t_hi) {
       ropts.trim_t_hi_rows = static_cast<int>(pa.trim_t_hi);
     }
+    if (pa.have_m_B) ropts.m_B_g = pa.m_B; // the first-law refit's m_j
     const eeos::RepairResult repair_result = eeos::repair_table(table, ropts);
     std::cout << "repair (in-memory): status="
               << (repair_result.status == eeos::Status::ok ? "ok" : "repaired")
@@ -822,6 +828,7 @@ int run_con2prim_level(const ParsedArgs &pa) {
     if (pa.have_trim_t_hi) {
       ropts.trim_t_hi_rows = static_cast<int>(pa.trim_t_hi);
     }
+    if (pa.have_m_B) ropts.m_B_g = pa.m_B; // the first-law refit's m_j
     const eeos::RepairResult repair_result = eeos::repair_table(table, ropts);
     std::cout << "repair (in-memory): status="
               << (repair_result.status == eeos::Status::ok ? "ok" : "repaired")
@@ -917,6 +924,7 @@ int run_accuracy_level(const ParsedArgs &pa) {
   if (!pa.no_repair) {
     eeos::RepairOptions ropts;
     if (pa.have_trim_t_hi) ropts.trim_t_hi_rows = static_cast<int>(pa.trim_t_hi);
+    if (pa.have_m_B) ropts.m_B_g = pa.m_B; // the first-law refit's m_j
     const eeos::RepairResult rr = eeos::repair_table(table, ropts);
     std::cout << "repair (in-memory): entries=" << rr.entries.size() << " t_rows_dropped=" << rr.t_hi_rows_dropped
               << "\n";

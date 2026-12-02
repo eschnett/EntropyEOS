@@ -10,8 +10,14 @@ working rules that are easy to miss.
 nuclear equations of state in GRMHD codes: it checks and repairs stellarcollapse-format
 HDF5 tables, turns the $F(\rho, T, Y_e)$ table into a single potential $U(\rho, s, Y_e)$
 (B-spline fit with C² extension tails), and provides `prim2con`/`con2prim` built on
-that potential, iterating on entropy $s$ and rapidity $w$. Version 1.2.0 (M1–M4
-complete).
+that potential, iterating on entropy $s$ and rapidity $w$. Version 2.0.0 (M1–M5).
+Besides the default two-field adapter (`EntropyEOSView`: entropy and log-energy fits)
+it offers an opt-in one-field free-energy view (`FreeEnergyEOSView`), closed-form
+analytic EOSs (`IdealGasEOS`, `HybridEOS`) behind the same EOS interface, a two-level
+state policy (`con2prim_safe` projection, `apply_policy` physics), the table's
+composition for leakage rates, and the cold β-equilibrium slice for initial data.
+Much of 2.0.0 is ported from EntropyEOS.jl, the Julia translation
+(`~/src/jl/EntropyEOS`), which had moved ahead of the C++.
 
 ## Documents
 
@@ -19,11 +25,12 @@ complete).
 |---|---|
 | `README.md` | user-facing overview, physics background, example, GPU usage, status |
 | `CODE.md` | code design: environment, versioning, layout, data model, harnesses, milestones with measured results, open decisions |
-| `con2prim-entropy-rapidity.md` | physics of the inversion |
+| `con2prim-entropy-rapidity.md` | physics of the inversion; §11 the two-level state policy (2.0.0) |
 | `eos-adapter-F-to-U.md` | the $F \to U$ adapter design (§10 audits, §11 API) |
+| `eos-free-energy.md` | the opt-in one-field free-energy view (M5d), its derived extensions, measurements, WP5 repair stages (the guarded first-law refit, on by default) |
 | `eos-causality-repair.md` | the causal-cap repair stage (M3f) |
 | `eos-causal-tail.md` | causal extension tails (M3g u-high, M3i x-low) |
-| `eos-device-interface.md` | CUDA/HIP/SYCL device interface (M4); §8 lists deferred follow-ups |
+| `eos-device-interface.md` | CUDA/HIP/SYCL device interface (M4; 2.0.0 mirrors in §4c); §8 lists deferred follow-ups |
 | `RELATED.md` | related software and literature |
 | `tables/README.md` | how to download the EOS tables, citations |
 | `TODO.md` | **Erik's working notes — never modify this file** |
@@ -82,14 +89,32 @@ cluster (H200, `h200q` partition).
 - **`RawTable` is verbatim** file content (file units, every dataset and attribute);
   unit conversion happens at the adapter-build boundary. Do not convert at read time.
 - **`eeos::real`** (`double`, in `defs.hpp`) should be used throughout rather than
-  `double`; watch literal constants.
+  `double`; watch literal constants. A single-precision build is not planned (decided
+  for 2.0.0, CODE.md "Open decisions").
+- **Every EOS type has the same interface.** `prim2con`, `con2prim`, the state policy
+  and the audits are templates over the EOS; the members they call are listed in
+  `core/analytic_eos.hpp`'s header comment. `EntropyEOSView`, `FreeEnergyEOSView`,
+  `IdealGasEOS` and `HybridEOS` all provide them; a new EOS type must too.
 - **OpenMP** pragmas are guarded by `_OPENMP`; the code must also build and run serially.
 - **Device mirrors:** `device/mirror_hip.hpp` must stay the mechanical `cuda`→`hip`
   rename of `mirror_cuda.hpp` (enforced by `tests/check_mirror_parallel.sh`). Edit
-  both together. The umbrella header never includes `device/`.
+  both together, and `mirror_sycl.hpp` alongside. Each mirror has one class per
+  device-side object (`*EntropyEOS`, `*FreeEnergyEOS`, `*Composition`), all built on one
+  move-only buffer class. The umbrella header never includes `device/`.
 - **Tests** use the vendored `tests/doctest.h`. The synthetic EOS (`host/synthetic`)
   supplies closed-form ground truth, and the `--synthetic-dirty` preset reproduces
   real-table pathologies so that CI covers them without tables.
+  `SyntheticOptions::with_composition` adds multilinear composition fields that
+  trilinear interpolation reproduces exactly.
+- **Defaults stay on the two-field path.** The free-energy view and the WP5 treatment 1
+  stage (`RepairOptions::free_energy_monotone`) are opt-in; making either a default
+  needs measured before/after numbers and Erik's decision. The first-law refit
+  (`first_law_refit`, treatment 2) is ON by default since 2.0.0 (Erik: "first-law
+  consistency wins for all tables"), under a guard that never lets it grow a (4,4,4)
+  monotonicity or causality count; `--no-first-law-refit` pins the 1.x repair.
+- **`eos_repair` needs the table's baryon mass** since 2.0.0 (the refit's m_j): SRO and
+  APR tables are repaired with `--m-B 1.67492749804e-24`; `tools/repair_tables.sh`
+  passes it.
 
 ## Versioning and releases
 

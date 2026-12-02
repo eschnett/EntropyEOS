@@ -97,7 +97,12 @@ struct BsplineCell {
 
 EEOS_HOST_DEVICE inline BsplineCell bspline_cell(real x, real x0, real h, int n) {
   const real xi = (x - x0) / h;
-  const int i = bspline_clamp_int(static_cast<int>(std::floor(xi)), 0, n - 2);
+  // Clamp before the conversion to int: converting a NaN or an out-of-range value is
+  // undefined behaviour. A NaN x lands in cell 0 with t = NaN, so the result stays NaN.
+  real xc = xi;
+  if (!(xc >= real(0))) xc = real(0);
+  if (xc > static_cast<real>(n - 2)) xc = static_cast<real>(n - 2);
+  const int i = bspline_clamp_int(static_cast<int>(std::floor(xc)), 0, n - 2);
   return BsplineCell{i, xi - static_cast<real>(i)};
 }
 

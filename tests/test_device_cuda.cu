@@ -6,6 +6,12 @@
 // con2prim_safe over N sampled states in device code, and gates the results
 // against the host-side GROUND TRUTH (not bitwise against the CPU: device
 // libm differs from glibc by ULPs, so |GPU-CPU| is reported, never gated).
+// 2.0.0: the same suite runs a second time on the one-field
+// FreeEnergyEOSView (device/mirror_cuda.hpp's CudaFreeEnergyEOS, built by
+// build_free_energy_eos from the same table), each representation gated
+// against its own host results; and composition() (CudaComposition) is
+// evaluated on the device and gated against the host for tables that carry
+// the composition fields (the synthetic table is built with them).
 // Plain main(), no doctest: this binary's job is a measured report run
 // manually under the scheduler, never part of `make test` (the .cu extension
 // keeps it out of the tests/test_*.cpp wildcard). Exit code: 0 pass,
@@ -17,7 +23,8 @@
 //   nvcc -O2 -std=c++17 -arch=sm_90 --expt-relaxed-constexpr -I. \
 //     tests/test_device_cuda.cu entropy_eos/host/table.cpp \
 //     entropy_eos/host/synthetic.cpp entropy_eos/host/bspline_fit.cpp \
-//     entropy_eos/host/adapter_build.cpp -o tests/test_device_cuda
+//     entropy_eos/host/adapter_build.cpp entropy_eos/host/free_energy_build.cpp \
+//     entropy_eos/host/composition_build.cpp -o tests/test_device_cuda
 //
 // Real-table mode (-DEEOS_GPU_TEST_HDF5 plus io/check/repair TUs and -lhdf5;
 // see the Makefile's gpu-test block):
@@ -26,6 +33,7 @@
 //     -DEEOS_GPU_TEST_HDF5 tests/test_device_cuda.cu \
 //     entropy_eos/host/table.cpp entropy_eos/host/synthetic.cpp \
 //     entropy_eos/host/bspline_fit.cpp entropy_eos/host/adapter_build.cpp \
+//     entropy_eos/host/free_energy_build.cpp entropy_eos/host/composition_build.cpp \
 //     entropy_eos/host/io_stellarcollapse.cpp entropy_eos/host/check.cpp \
 //     entropy_eos/host/repair.cpp -lhdf5 -o tests/test_device_cuda
 //
@@ -49,11 +57,15 @@
 #include <cuda_runtime.h>
 
 #include "entropy_eos/core/adapter_eval.hpp"
+#include "entropy_eos/core/composition_eval.hpp"
 #include "entropy_eos/core/con2prim.hpp"
+#include "entropy_eos/core/free_energy_eval.hpp"
 #include "entropy_eos/core/prim2con.hpp"
 #include "entropy_eos/core/state_policy.hpp"
 #include "entropy_eos/device/mirror_cuda.hpp"
 #include "entropy_eos/host/adapter_build.hpp"
+#include "entropy_eos/host/composition_build.hpp"
+#include "entropy_eos/host/free_energy_build.hpp"
 #include "entropy_eos/host/synthetic.hpp"
 #ifdef EEOS_GPU_TEST_HDF5
 #include "entropy_eos/host/io_stellarcollapse.hpp"
@@ -112,24 +124,28 @@ struct Timer {
 } // namespace
 
 // --- Device kernels: one thread per state, the same core/ calls the CPU
-// reference makes. The EntropyEOSView is passed BY VALUE (a ~300-byte kernel
-// argument); its two coefficient pointers are the device copies.
+// reference makes. The view (EntropyEOSView or, 2.0.0, FreeEnergyEOSView) is
+// passed BY VALUE (a few-hundred-byte kernel argument); its coefficient
+// pointers are the device copies.
 
-__global__ void eval_kernel(eeos::EntropyEOSView eos, const eeos::real *rho, const eeos::real *s,
+template <class View>
+__global__ void eval_kernel(View eos, const eeos::real *rho, const eeos::real *s,
                             const eeos::real *ye, eeos::EOSPoint *out, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   out[i] = eos.evaluate(rho[i], s[i], ye[i], eeos::detail::p2c_nan());
 }
 
-__global__ void con2prim_cold_kernel(eeos::EntropyEOSView eos, const eeos::Con2PrimIn *in,
+template <class View>
+__global__ void con2prim_cold_kernel(View eos, const eeos::Con2PrimIn *in,
                                      eeos::Con2PrimOptions opts, eeos::Con2PrimOut *out, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   out[i] = eeos::con2prim(eos, in[i], opts);
 }
 
-__global__ void con2prim_warm_kernel(eeos::EntropyEOSView eos, const eeos::Con2PrimIn *in,
+template <class View>
+__global__ void con2prim_warm_kernel(View eos, const eeos::Con2PrimIn *in,
                                      eeos::Con2PrimOptions opts, const eeos::real *s_g,
                                      const eeos::real *w_g, const eeos::real *u_g,
                                      eeos::Con2PrimOut *out, int n) {
@@ -138,7 +154,8 @@ __global__ void con2prim_warm_kernel(eeos::EntropyEOSView eos, const eeos::Con2P
   out[i] = eeos::con2prim(eos, in[i], opts, s_g[i], w_g[i], u_g[i]);
 }
 
-__global__ void con2prim_safe_kernel(eeos::EntropyEOSView eos, const eeos::Con2PrimIn *in,
+template <class View>
+__global__ void con2prim_safe_kernel(View eos, const eeos::Con2PrimIn *in,
                                      eeos::Con2PrimOptions opts, eeos::ProjectionOptions proj,
                                      eeos::PolicyOptions pol, eeos::Con2PrimSafeOut *out, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -147,64 +164,23 @@ __global__ void con2prim_safe_kernel(eeos::EntropyEOSView eos, const eeos::Con2P
   out[i] = eeos::apply_policy(eos, in[i], eeos::con2prim_safe(eos, in[i], opts, proj), proj, pol);
 }
 
-int main(int argc, char **argv) {
-  int n = 1 << 20;
-  int block = 256;
-  std::string table_path;
-  for (int a = 1; a < argc; ++a) {
-    if (!std::strcmp(argv[a], "--n") && a + 1 < argc) n = std::atoi(argv[++a]);
-    else if (!std::strcmp(argv[a], "--block") && a + 1 < argc) block = std::atoi(argv[++a]);
-    else if (!std::strcmp(argv[a], "--table") && a + 1 < argc) table_path = argv[++a];
-    else {
-      std::fprintf(stderr, "usage: %s [--n N] [--block B] [--table file.h5]\n", argv[0]);
-      return 2;
-    }
-  }
+// 2.0.0: composition at (rho*, T_MeV, Ye), the call a leakage scheme makes
+// after con2prim.
+__global__ void composition_kernel(eeos::CompositionView cv, const eeos::real *rho,
+                                   const eeos::real *T, const eeos::real *ye,
+                                   eeos::Composition *out, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  out[i] = eeos::composition(cv, rho[i], T[i], ye[i]);
+}
 
-  // --- Build the EOS on the host. ------------------------------------------
-  // Synthetic default: the analytic ideal gas at real-table scale, so
-  // coefficient-array traffic is realistic. refine=2 keeps the (serial in
-  // this HDF5/OpenMP-free build) kappa/monotonicity scans to seconds -- the
-  // refine level only affects build-time audit resolution, never the fitted
-  // splines, so CPU and GPU see the identical EOS either way.
-  eeos::EntropyEOS eos = [&]() {
-    if (table_path.empty()) {
-      eeos::SyntheticOptions sopts;
-      sopts.nrho = 234;
-      sopts.ntemp = 180;
-      sopts.nye = 50;
-      const eeos::RawTable table = eeos::make_synthetic_table(sopts);
-      eeos::BuildOptions bopts;
-      bopts.refine = 2;
-      return eeos::build_entropy_eos(table, bopts);
-    }
-#ifdef EEOS_GPU_TEST_HDF5
-    eeos::RawTable table = eeos::read_stellarcollapse(table_path);
-    const eeos::RepairResult rep = eeos::repair_table(table);
-    std::printf("repair: status %d, %zu entries\n", static_cast<int>(rep.status),
-                rep.entries.size());
-    return eeos::build_entropy_eos(table);
-#else
-    std::fprintf(stderr, "--table requires a -DEEOS_GPU_TEST_HDF5 build (see file header)\n");
-    std::exit(2);
-#endif
-  }();
-  const eeos::EntropyEOSView hview = eos.view();
-  std::printf("eos: %s, box x [%g, %g] u [%g, %g] y [%g, %g]\n",
-              table_path.empty() ? "synthetic ideal gas (234x180x50)" : table_path.c_str(),
-              double(hview.x_lo), double(hview.x_hi), double(hview.u_lo), double(hview.u_hi),
-              double(hview.y_lo), double(hview.y_hi));
-
-  // --- Report the device, mirror the EOS. ----------------------------------
-  cudaDeviceProp prop;
-  CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
-  std::printf("device: %s (sm_%d%d), %d states, block %d\n", prop.name, prop.major, prop.minor, n,
-              block);
-  const eeos::CudaEntropyEOS mirror(eos);
-  const eeos::EntropyEOSView dview = mirror.view();
-  std::printf("mirrored %.1f MB of coefficients\n",
-              (eos.sigma_coeffs().size() + eos.L_coeffs().size()) * sizeof(double) / 1048576.0);
-
+// The M4 suite on one representation: sample N ground-truth states from the
+// host view, run evaluate / cold / warm / con2prim_safe+apply_policy on the
+// CPU (serial) and the GPU, gate the GPU against the host. Returns the
+// number of failed gates.
+template <class View>
+int run_suite(const char *label, const View &hview, const View &dview, int n, int block) {
+  std::printf("\n=== representation: %s ===\n", label);
   // --- Sample N ground-truth states. ----------------------------------------
   // Interior in (x, s, ye) with a 2% srange margin; rapidity uniform in
   // [0, 6); half the states magnetized with B^2/p log-uniform in [1e-3, 10].
@@ -480,6 +456,177 @@ int main(int argc, char **argv) {
   CUDA_CHECK(cudaEventDestroy(ev0));
   CUDA_CHECK(cudaEventDestroy(ev1));
 
+  return failures;
+}
+
+// 2.0.0: composition() on the device against the host, at the (rho*, T, Ye)
+// of N states sampled like the suite's (T = the EOS's T_F_MeV there), plus a
+// slice outside the table box (clamped on both sides). Interpolation is
+// trilinear, so the only GPU/CPU difference is libm's log10 in the cell
+// coordinates: gated at 1e-9 (1 + |cpu|) per field, with identical NaN
+// patterns, and the mass fractions must stay in [0, 1].
+int run_composition(const eeos::CompositionView &hcv, const eeos::CompositionView &dcv,
+                    const eeos::EntropyEOSView &hview, int n, int block) {
+  std::printf("\n=== composition ===\n");
+  std::mt19937_64 rng(54321);
+  std::uniform_real_distribution<double> uni(0.0, 1.0);
+  std::vector<eeos::real> rho(n), T(n), ye(n);
+  for (int i = 0; i < n; ++i) {
+    const eeos::real x = hview.x_lo + (hview.x_hi - hview.x_lo) * uni(rng);
+    rho[i] = std::pow(eeos::real(10), x);
+    ye[i] = hview.y_lo + (hview.y_hi - hview.y_lo) * uni(rng);
+    const eeos::SRange sr = hview.srange(rho[i], ye[i]);
+    const eeos::real s = sr.s_min + (sr.s_max - sr.s_min) * (eeos::real(0.02) + eeos::real(0.96) * uni(rng));
+    T[i] = hview.evaluate(rho[i], s, ye[i], eeos::detail::p2c_nan()).T_F_MeV;
+    if (i % 64 == 0) { // outside the box: clamped
+      rho[i] *= eeos::real(1e-3);
+      T[i] *= eeos::real(1e3);
+      ye[i] = eeos::real(-0.1);
+    }
+  }
+  std::vector<eeos::Composition> cpu(n), gpu(n);
+  Timer tc;
+  for (int i = 0; i < n; ++i) cpu[i] = eeos::composition(hcv, rho[i], T[i], ye[i]);
+  const double t_cpu = tc.seconds();
+
+  eeos::real *rho_d, *T_d, *ye_d;
+  eeos::Composition *out_d;
+  CUDA_CHECK(cudaMalloc(&rho_d, n * sizeof(eeos::real)));
+  CUDA_CHECK(cudaMalloc(&T_d, n * sizeof(eeos::real)));
+  CUDA_CHECK(cudaMalloc(&ye_d, n * sizeof(eeos::real)));
+  CUDA_CHECK(cudaMalloc(&out_d, n * sizeof(eeos::Composition)));
+  CUDA_CHECK(cudaMemcpy(rho_d, rho.data(), n * sizeof(eeos::real), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(T_d, T.data(), n * sizeof(eeos::real), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(ye_d, ye.data(), n * sizeof(eeos::real), cudaMemcpyHostToDevice));
+  const int grid = (n + block - 1) / block;
+  composition_kernel<<<grid, block>>>(dcv, rho_d, T_d, ye_d, out_d, n); // warm-up
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaDeviceSynchronize());
+  cudaEvent_t ev0, ev1;
+  CUDA_CHECK(cudaEventCreate(&ev0));
+  CUDA_CHECK(cudaEventCreate(&ev1));
+  CUDA_CHECK(cudaEventRecord(ev0));
+  composition_kernel<<<grid, block>>>(dcv, rho_d, T_d, ye_d, out_d, n);
+  CUDA_CHECK(cudaEventRecord(ev1));
+  CUDA_CHECK(cudaEventSynchronize(ev1));
+  float ms = 0;
+  CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+  CUDA_CHECK(cudaMemcpy(gpu.data(), out_d, n * sizeof(eeos::Composition), cudaMemcpyDeviceToHost));
+
+  constexpr int nf = 10;
+  const char *names[nf] = {"mu_e", "mu_hat", "mu_nu", "X_n", "X_p", "X_alpha", "X_h", "X_l", "A_bar", "Z_bar"};
+  auto field = [](const eeos::Composition &c, int f) {
+    const eeos::real v[nf] = {c.mu_e, c.mu_hat, c.mu_nu, c.X_n, c.X_p, c.X_alpha, c.X_h, c.X_l, c.A_bar, c.Z_bar};
+    return double(v[f]);
+  };
+  int bad = 0, nan_mismatch = 0, out_of_range = 0;
+  double dmax[nf] = {};
+  for (int i = 0; i < n; ++i) {
+    for (int f = 0; f < nf; ++f) {
+      const double c = field(cpu[i], f), g = field(gpu[i], f);
+      if (std::isnan(c) || std::isnan(g)) {
+        nan_mismatch += std::isnan(c) != std::isnan(g);
+        continue;
+      }
+      const double d = std::fabs(g - c) / (1 + std::fabs(c));
+      dmax[f] = std::fmax(dmax[f], d);
+      bad += d > 1e-9;
+      if (f >= 3 && f <= 7) out_of_range += g < 0 || g > 1;
+    }
+  }
+  std::printf("composition gpu-cpu max |d|/(1+|cpu|):");
+  for (int f = 0; f < nf; ++f) std::printf(" %s %.1e", names[f], dmax[f]);
+  std::printf("\ncomposition: %d values above 1e-9, %d NaN-pattern mismatches, %d GPU mass fractions "
+              "outside [0,1]\n",
+              bad, nan_mismatch, out_of_range);
+  std::printf("composition throughput (Mstates/s): cpu(1core) %.3f gpu %.1f ratio %.0f\n", n / t_cpu / 1e6,
+              n / (ms / 1e3) / 1e6, t_cpu / (ms / 1e3));
+  CUDA_CHECK(cudaFree(rho_d));
+  CUDA_CHECK(cudaFree(T_d));
+  CUDA_CHECK(cudaFree(ye_d));
+  CUDA_CHECK(cudaFree(out_d));
+  CUDA_CHECK(cudaEventDestroy(ev0));
+  CUDA_CHECK(cudaEventDestroy(ev1));
+  const int failures = (bad || nan_mismatch || out_of_range) ? 1 : 0;
+  if (failures) std::printf("  GATE FAIL: composition\n");
+  return failures;
+}
+
+int main(int argc, char **argv) {
+  int n = 1 << 20;
+  int block = 256;
+  std::string table_path;
+  for (int a = 1; a < argc; ++a) {
+    if (!std::strcmp(argv[a], "--n") && a + 1 < argc) n = std::atoi(argv[++a]);
+    else if (!std::strcmp(argv[a], "--block") && a + 1 < argc) block = std::atoi(argv[++a]);
+    else if (!std::strcmp(argv[a], "--table") && a + 1 < argc) table_path = argv[++a];
+    else {
+      std::fprintf(stderr, "usage: %s [--n N] [--block B] [--table file.h5]\n", argv[0]);
+      return 2;
+    }
+  }
+
+  // --- Build the EOS on the host. ------------------------------------------
+  // Synthetic default: the analytic ideal gas at real-table scale, so
+  // coefficient-array traffic is realistic, with the composition datasets
+  // (2.0.0). refine=2 keeps the (serial in this HDF5/OpenMP-free build)
+  // kappa/monotonicity scans to seconds -- the refine level only affects
+  // build-time audit resolution, never the fitted splines, so CPU and GPU see
+  // the identical EOS either way. Both representations are built from the
+  // same (repaired) table.
+  eeos::BuildOptions bopts;
+  const eeos::RawTable table = [&]() {
+    if (table_path.empty()) {
+      eeos::SyntheticOptions sopts;
+      sopts.nrho = 234;
+      sopts.ntemp = 180;
+      sopts.nye = 50;
+      sopts.with_composition = true;
+      bopts.refine = 2;
+      return eeos::make_synthetic_table(sopts);
+    }
+#ifdef EEOS_GPU_TEST_HDF5
+    eeos::RawTable t = eeos::read_stellarcollapse(table_path);
+    const eeos::RepairResult rep = eeos::repair_table(t);
+    std::printf("repair: status %d, %zu entries\n", static_cast<int>(rep.status),
+                rep.entries.size());
+    return t;
+#else
+    std::fprintf(stderr, "--table requires a -DEEOS_GPU_TEST_HDF5 build (see file header)\n");
+    std::exit(2);
+#endif
+  }();
+  const eeos::EntropyEOS eos = eeos::build_entropy_eos(table, bopts);
+  const eeos::FreeEnergyEOS fe = eeos::build_free_energy_eos(table, bopts);
+  const eeos::EntropyEOSView hview = eos.view();
+  std::printf("eos: %s, box x [%g, %g] u [%g, %g] y [%g, %g]\n",
+              table_path.empty() ? "synthetic ideal gas (234x180x50)" : table_path.c_str(),
+              double(hview.x_lo), double(hview.x_hi), double(hview.u_lo), double(hview.u_hi),
+              double(hview.y_lo), double(hview.y_hi));
+
+  // --- Report the device, mirror the EOS. ----------------------------------
+  cudaDeviceProp prop;
+  CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+  std::printf("device: %s (sm_%d%d), %d states, block %d\n", prop.name, prop.major, prop.minor, n,
+              block);
+  const eeos::CudaEntropyEOS mirror(eos);
+  std::printf("mirrored %.1f MB of coefficients (two-field), %.1f MB (free-energy)\n",
+              (eos.sigma_coeffs().size() + eos.L_coeffs().size()) * sizeof(double) / 1048576.0,
+              fe.phi_coeffs().size() * sizeof(double) / 1048576.0);
+  int failures = run_suite("two-field (EntropyEOSView)", hview, mirror.view(), n, block);
+  {
+    const eeos::CudaFreeEnergyEOS fe_mirror(fe);
+    failures += run_suite("free-energy (FreeEnergyEOSView)", fe.view(), fe_mirror.view(), n, block);
+  }
+  try {
+    const eeos::CompositionTable ct = eeos::build_composition(table, eos);
+    const eeos::CudaComposition c_mirror(ct);
+    failures += run_composition(ct.view(), c_mirror.view(), hview, n, block);
+  } catch (const std::exception &e) {
+    std::printf("\n=== composition ===\nskipped: %s\n", e.what());
+  }
+
+  std::printf("\noverall: ");
   std::printf("%s\n", failures == 0 ? "PASS" : "FAIL");
   return failures == 0 ? 0 : 1;
 }

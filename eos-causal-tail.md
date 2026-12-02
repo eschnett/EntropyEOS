@@ -169,16 +169,31 @@ Measured: x_low `c_s² ≥ 1` **500,561 → 0** (LS220) and **688,076 → 0** (S
 `c_s² ≤ 0` **79,634 → 683** and **107,006 → 25,681**, with the worst excess falling
 from 5.69 / 10.14 to **3.2e-4 / 1.5e-3**. The other three bands are unchanged
 number for number. **No causal slope clamp was added on this side** (the mirror of
-§3's `u_high_b_cap`): the measured asymptote is 1/3, and unlike the u-high clamp —
-which the synthetic ideal gas trips at every seam point, keeping it covered in CI —
-an x-low clamp would be dead code on every table available. Full numbers in CODE.md's
-M3i findings block.
+§3's `u_high_b_cap`): the measured asymptote is 1/3, and an x-low clamp would be
+dead code on every table available. Full numbers in CODE.md's M3i findings block.
+
+## 5a. Correction (2.0.0): the clamp's trigger
+
+§3's trigger, b/α − 1 > `cs2_ext_cap`, is the far tail's c_s² only at a radiation seam
+(σ ∝ 1/ρ and ε ∝ 1/ρ, i.e. `g_x` = −ln 10, `L_x` = −1). The general asymptote of the
+u-high tail is M3k's c_inf = k0 + j0/(ln10 (1 + k0)), k0 = A − rB, of which b/α − 1 is
+the case A = −1, B = −ln 10. At an ideal-gas seam — the synthetic table, entropy
+linear in u and ε ∝ T — b/α − 1 is 15–31 while the true asymptote is 2/3, so the clamp
+fired at every seam point, gave L a jump in L_uu (+0.037 → −17.8) at u_hi and drove
+c_s² to [−0.24, 0.013] across the band (3,600 of 34,560 points ≤ 0), instead of the
+gas's own [0.087, 0.39]. It was read at the time as the ideal gas "needing" the clamp.
+Since 2.0.0 the clamp is weighted by μ = S((c_inf − (cap − 0.1))/0.1), c_inf from the
+UNCAPPED tail (`aeval_cap_weight()`, `aeval_u_high_effective()`): the full clamp
+wherever the tail would reach the cap, none 0.1 below it, smooth in between, the full
+clamp for a NaN c_inf. The clamp binds at no seam point of any real table, so their
+results are unchanged bit for bit; on the synthetic gas the band is now within 2.6 % of
+the exact c_s² and C² at the seam (jump in c_s² 5·10⁻¹⁰).
 
 ## 6. Tests and acceptance
 
-- **Unit (exactness):** on the synthetic hot gas (radiation-dominated boundary),
-  the far u-high tail must measure c_s² → b/α − 1 (≈ 1/3) to the audit's
-  tolerance; a hand-built σ/L pair with known slopes checks the log-track
+- **Unit (exactness):** on the synthetic hot gas (an ideal-gas boundary, not a
+  radiation one — §5a), the u-high band must reproduce the gas's own c_s² (within 5 %)
+  and be C² at the seam; a hand-built σ/L pair with known slopes checks the log-track
   transforms and the clamp arithmetic to roundoff. In-box bit-identity before vs
   after (both fields, all 12 derivatives, at random in-box points).
 - **Extension-band map (both real tables):** u-high band c_s² ≥ 1 count → 0

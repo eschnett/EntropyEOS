@@ -280,10 +280,11 @@
 //
 // No causal slope clamp is added on this side (the mirror of M3g's
 // u_high_b_cap): with both families corrected the measured band asymptote is
-// 1/3, and unlike the u-high clamp -- which the synthetic ideal gas trips at
-// every seam point and so keeps covered in CI -- an x-low clamp would be
-// dead code on every table available. See CODE.md's "M3i empirical
-// findings".
+// 1/3, and an x-low clamp would be dead code on every table available. See
+// CODE.md's "M3i empirical findings". (M3i also argued that the u-high clamp
+// was kept covered because the synthetic ideal gas tripped it at every seam
+// point; 2.0.0 found that tripping to be the bug aeval_cap_weight() fixes,
+// and the clamp is now covered by direct tests of aeval_u_high_effective().)
 //
 // Unchanged by M3i: both u-tails (including all of M3g), both fields'
 // x-HIGH tails, the monotonicity guards' semantics, srange()/flags/the
@@ -555,21 +556,46 @@ EEOS_HOST_DEVICE inline bool aeval_xlow_log_ok(const BsplineEval3 &g, real w, re
 // lock is faded out (module header, "M3K U-HIGH RATIO LOCK").
 constexpr real kLockGateWidth = real(0.1);
 
-// M3k: the ratio lock's weight lambda in [0, 1] at one seam: the quintic
-// smoothstep of (cap - c_inf)/kLockGateWidth, with the locked tail's
-// asymptotic c_inf = k0 + j0/(ln10 (1 + k0)), k0 = A - r B, j0 = C - r D.
-// 0 (no lock) when 1 + k0 <= 0 (h would not stay positive) or for NaN.
-EEOS_HOST_DEVICE inline real aeval_lock_weight(real A, real B, real C, real D, real r, real cap) {
+// M3k: the asymptotic c_s^2 of an L u-high tail with L-slope ratio r =
+// (L's phase-2 slope)/alpha at one seam: c_inf = k0 + j0/(ln10 (1 + k0)),
+// k0 = A - r B, j0 = C - r D (module header, "M3K U-HIGH RATIO LOCK"). NaN
+// when 1 + k0 <= 0 (h would not stay positive) or for NaN input.
+EEOS_HOST_DEVICE inline real aeval_tail_c_inf(real A, real B, real C, real D, real r) {
   const real k0 = A - r * B;
-  if (!(real(1) + k0 > real(0))) return real(0);
-  const real c_inf = k0 + (C - r * D) / (kLn10 * (real(1) + k0));
-  real z = (cap - c_inf) / kLockGateWidth;
+  if (!(real(1) + k0 > real(0))) return nan_real();
+  return k0 + (C - r * D) / (kLn10 * (real(1) + k0));
+}
+
+// The quintic smoothstep S(z) clamped to [0, 1]; 0 for NaN. S is exactly 1
+// at z = 1, but just below it rounding (and FMA contraction, e.g. g++ on
+// x86-64) can land one ulp above 1.
+EEOS_HOST_DEVICE inline real aeval_smoothstep(real z) {
   if (!(z > real(0))) return real(0); // also NaN
   if (z > real(1)) z = real(1);
-  // The smoothstep is exactly 1 at z = 1, but just below it rounding (and
-  // FMA contraction, e.g. g++ on x86-64) can land one ulp above 1.
   const real s = z * z * z * (real(10) - real(15) * z + real(6) * z * z);
   return s < real(1) ? s : real(1);
+}
+
+// M3k: the ratio lock's weight lambda in [0, 1] at one seam: the quintic
+// smoothstep of (cap - c_inf)/kLockGateWidth, c_inf = aeval_tail_c_inf() of
+// the locked tail. 0 (no lock) when c_inf is NaN.
+EEOS_HOST_DEVICE inline real aeval_lock_weight(real A, real B, real C, real D, real r, real cap) {
+  return aeval_smoothstep((cap - aeval_tail_c_inf(A, B, C, D, r)) / kLockGateWidth);
+}
+
+// 2.0.0: the M3g causal cap's weight mu in [0, 1] at one seam. M3g's trigger,
+// b/alpha - 1 > cs2_ext_cap, is the tail's asymptotic c_s^2 only at a
+// radiation seam (A = -1, B = -ln10 in aeval_tail_c_inf()); at an ideal-gas
+// seam (the synthetic table: b/alpha - 1 ~ 15-31 against a true c_inf of
+// 2/3) it fired everywhere, gave L a second-derivative jump at u_hi and drove
+// c_s^2 negative across the band. So the cap is gated on the general
+// asymptote of the UNCAPPED tail: mu = S((c_inf - (cap - kLockGateWidth)) /
+// kLockGateWidth) -- the full cap wherever that tail would reach the cap,
+// none where it stays kLockGateWidth below it, smooth in between; 1 (the
+// full cap, as before) for a NaN c_inf.
+EEOS_HOST_DEVICE inline real aeval_cap_weight(real c_inf, real cap) {
+  if (!(c_inf == c_inf)) return real(1);
+  return aeval_smoothstep((c_inf - (cap - kLockGateWidth)) / kLockGateWidth);
 }
 
 enum class TailAxis { x, u };
@@ -591,6 +617,26 @@ struct TailSpec {
   real lock_gxx = real(0);
   real lock_cap = real(0); // cs2_ext_cap, against which the lock is gated
 };
+
+// The effective primary track of L's u-HIGH tail where the lock data are
+// present (spec.lock_alpha > 0): the monotonicity floor, then the M3g causal
+// cap weighted by aeval_cap_weight() of the uncapped tail's asymptote. A, C
+// are the field's own x-structure at the seam (A = L_x + (w/3) L_xu, C =
+// L_xx, as aeval_lock_weight() takes them). Where the cap does not bind, or
+// mu = 0, this is exactly the floored track; where mu = 1, exactly M3g's.
+EEOS_HOST_DEVICE inline Track1D aeval_u_high_effective(const Track1D &f_in, real A, real C, const TailSpec &spec) {
+  const Track1D t_unc = aeval_floor_slope(f_in, real(1), spec.w, spec.m_floor);
+  if (!(spec.m_cap > real(0))) return t_unc;
+  const Track1D t_cap = aeval_capped_effective(f_in, spec.w, spec.m_floor, spec.m_cap);
+  if (t_cap.f2 == t_unc.f2) return t_unc;
+  const real r = aeval_phase2_slope(t_unc, real(1), spec.w) / spec.lock_alpha;
+  const real w3 = spec.w / real(3);
+  const real mu = aeval_cap_weight(
+      aeval_tail_c_inf(A, spec.lock_gx + w3 * spec.lock_gxu, C, spec.lock_gxx, r), spec.lock_cap);
+  Track1D t = t_unc;
+  t.f2 = t_unc.f2 + mu * (t_cap.f2 - t_unc.f2);
+  return t;
+}
 
 // Applies one axis's designed tail to a full BsplineEval3-shaped sample by
 // splitting it into the four tracks the mixed-derivative composition needs
@@ -623,12 +669,10 @@ EEOS_HOST_DEVICE inline BsplineEval3 aeval_apply_tail(const BsplineEval3 &b, rea
       // spline's L_xu toward the drift-free r * g_xu, r = (this field's
       // phase-2 slope) / alpha, with the gate weight lambda. The primary
       // track is exactly the M3g one.
-      const Track1D t_eff = spec.m_cap > real(0)
-                                ? aeval_capped_effective(f_in, spec.w, spec.m_floor, spec.m_cap)
-                                : aeval_floor_slope(f_in, real(1), spec.w, spec.m_floor);
+      const real w3 = spec.w / real(3);
+      const Track1D t_eff = aeval_u_high_effective(f_in, b.fx + w3 * b.fxu, b.fxx, spec);
       f_out = aeval_ramp_track(t_eff, d, spec.w);
       const real r = aeval_phase2_slope(t_eff, real(1), spec.w) / spec.lock_alpha;
-      const real w3 = spec.w / real(3);
       const real lambda = aeval_lock_weight(b.fx + w3 * b.fxu, spec.lock_gx + w3 * spec.lock_gxu,
                                             b.fxx, spec.lock_gxx, r, spec.lock_cap);
       fx_in.f2 = real(2) * lambda * (r * spec.lock_gxu - fx_in.f1) / spec.w;
@@ -1107,7 +1151,8 @@ struct UHighTailInfo {
   real b_cap;      // the causal cap on b, (1 + cs2_ext_cap)*alpha (0: inactive)
   real m_L_raw;    // L's phase-2 slope after the monotonicity floor, before the cap
   real m_L_cap;    // b_cap expressed in L-slope units (0: inactive)
-  bool clamped;    // the cap actually lowers the effective slope at this point
+  real cap_weight; // 2.0.0: the cap's gate weight mu (aeval_cap_weight()); 0: the cap is gated off
+  bool clamped;    // the cap actually lowers the effective slope at this point (mu > 0)
   bool floor_wins; // the cap fell below ext_slope_floor_L -- the floor wins (lexicographic)
 };
 
@@ -1312,6 +1357,40 @@ EEOS_HOST_DEVICE inline real EntropyEOSView::sigma_extended(real rho_star, real 
   return detail::aeval_extended(sigma, x, uu, y, sigma_ext_spec()).f;
 }
 
+namespace detail {
+
+// The M3g/2.0.0 audit arithmetic shared by both views' u_high_tail_info():
+// `sh` is sigma's log-tail data at the seam, `Lb` L's seam sample, `hu` the
+// u grid cell. Mirrors aeval_u_high_effective() exactly.
+EEOS_HOST_DEVICE inline UHighTailInfo aeval_u_high_tail_info(const SigmaUHigh &sh, const BsplineEval3 &Lb, real hu,
+                                                              real floor_L, real cs2_ext_cap, real shift_hat,
+                                                              real inv_c2) {
+  UHighTailInfo info;
+  info.alpha = sh.alpha;
+  info.b_cap = info.alpha > real(0) ? (real(1) + cs2_ext_cap) * info.alpha : real(0);
+  const Track1D t = aeval_floor_slope(Track1D{Lb.f, Lb.fu, Lb.fuu}, real(1), hu, floor_L);
+  info.m_L_raw = aeval_phase2_slope(t, real(1), hu);
+  info.m_L_cap = info.b_cap > real(0) ? aeval_L_slope_cap(Lb.f, info.b_cap, shift_hat, inv_c2) : real(0);
+
+  const real E = std::pow(real(10), Lb.f) * inv_c2;
+  const real eps = E - shift_hat;
+  info.b_raw = eps > real(0) ? kLn10 * info.m_L_raw * E / eps : real(0);
+
+  info.floor_wins = info.m_L_cap > real(0) && floor_L > real(0) && info.m_L_cap < floor_L;
+  const real hi = info.floor_wins ? floor_L : info.m_L_cap;
+  info.cap_weight = real(0);
+  if (info.m_L_cap > real(0) && info.alpha > real(0)) {
+    const real w3 = hu / real(3);
+    const real r = info.m_L_raw / info.alpha;
+    info.cap_weight = aeval_cap_weight(
+        aeval_tail_c_inf(Lb.fx + w3 * Lb.fxu, sh.g_x + w3 * sh.g_xu, Lb.fxx, sh.g_xx, r), cs2_ext_cap);
+  }
+  info.clamped = info.m_L_cap > real(0) && info.m_L_raw > hi && info.cap_weight > real(0);
+  return info;
+}
+
+} // namespace detail
+
 // M3g: recompute the u-high seam's clamp arithmetic at one (rho*, Ye) --
 // exactly the quantities aeval_extended() derives internally on the L
 // u-high path, exposed for the extension-band audit.
@@ -1319,26 +1398,10 @@ EEOS_HOST_DEVICE inline UHighTailInfo EntropyEOSView::u_high_tail_info(real rho_
   const real x_seam = detail::aeval_clamp(std::log10(rho_star), x_lo, x_hi);
   const real y = detail::aeval_clamp(ye, y_lo, y_hi);
 
-  UHighTailInfo info;
-  info.alpha = detail::aeval_sigma_u_high_alpha(sigma, x_seam, u_hi, y, ext_slope_floor_sigma);
-  info.b_cap = info.alpha > real(0) ? (real(1) + cs2_ext_cap) * info.alpha : real(0);
-
-  const BsplineEval3 Lb = bspline_eval3(L, x_seam, u_hi, y);
-  const detail::Track1D t =
-      detail::aeval_floor_slope(detail::Track1D{Lb.f, Lb.fu, Lb.fuu}, real(1), L.hu, ext_slope_floor_L);
-  info.m_L_raw = detail::aeval_phase2_slope(t, real(1), L.hu);
-  info.m_L_cap =
-      info.b_cap > real(0) ? detail::aeval_L_slope_cap(Lb.f, info.b_cap, shift_hat, inv_c2) : real(0);
-
-  const real E = std::pow(real(10), Lb.f) * inv_c2;
-  const real eps = E - shift_hat;
-  info.b_raw = eps > real(0) ? detail::kLn10 * info.m_L_raw * E / eps : real(0);
-
-  info.floor_wins = info.m_L_cap > real(0) && ext_slope_floor_L > real(0) &&
-                     info.m_L_cap < ext_slope_floor_L;
-  const real hi = info.floor_wins ? ext_slope_floor_L : info.m_L_cap;
-  info.clamped = info.m_L_cap > real(0) && info.m_L_raw > hi;
-  return info;
+  const detail::SigmaUHigh sh =
+      detail::aeval_sigma_u_high(sigma, x_seam, u_hi, y, ext_slope_floor_sigma);
+  return detail::aeval_u_high_tail_info(sh, bspline_eval3(L, x_seam, u_hi, y), L.hu, ext_slope_floor_L,
+                                        cs2_ext_cap, shift_hat, inv_c2);
 }
 
 namespace detail {
@@ -1539,14 +1602,17 @@ EEOS_HOST_DEVICE inline EOSPoint EntropyEOSView::entropy_from_energy(real rho_st
   unsigned flags = locate(rho_star, ye, x_use, y);
   // U = (1 + Uh)/kappa - 1 and Uh + shift_hat = 10^L/c^2, so a target in U
   // is one in L. The causal cap on L's tail slope applies only above the
-  // seam and does not depend on u, so passing it everywhere solves exactly
-  // the field eval_at() samples (the M3k lock moves only L's x-track).
+  // seam and does not depend on u, so passing it (and the lock data its
+  // 2.0.0 gate needs) everywhere solves exactly the field eval_at() samples.
   const real E_target = (kappa * (real(1) + U) - real(1) + shift_hat) / inv_c2;
   real u = u_ext_lo;
   int iters = 0;
   bool converged = true;
   if (E_target > real(0)) {
-    const detail::ExtendedFieldSampler smp{&L, x_use, y, L_ext_spec(u_high_b_cap(x_use, y))};
+    const detail::SigmaUHigh sh =
+        detail::aeval_sigma_u_high(sigma, detail::aeval_clamp(x_use, x_lo, x_hi), u_hi, y, ext_slope_floor_sigma);
+    const real b_cap = sh.alpha > real(0) ? (real(1) + cs2_ext_cap) * sh.alpha : real(0);
+    const detail::ExtendedFieldSampler smp{&L, x_use, y, L_ext_spec(b_cap, sh)};
     const detail::USolve r =
         detail::solve_u(smp, std::log10(E_target), u_ext_lo, u_ext_hi, u_guess, max_iter, true);
     u = r.u;

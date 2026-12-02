@@ -1,6 +1,7 @@
 # Con2Prim via Entropy and Rapidity — Design Task
 
-Draft v0.1, August 24, 2026. Working document; everything is up for iteration.
+Draft v0.1, August 24, 2026; §9.1–9.3 and §11 updated for 2.0.0 on December 1, 2026.
+Working document; everything is up for iteration.
 
 ## 1. Scope
 
@@ -189,6 +190,66 @@ convergent in practice. The production path is still the coupled $2\times2$ Newt
 guaranteed fallback, in the spirit of Kastaun et al.'s master function but with entropy as
 the thermal variable.
 
+### 9.1 The search stays inside the density box (2.0.0)
+
+The bracket $w \in [0, w_{\max}]$ above sweeps $\rho = D/\cosh w$ up to $\rho = D$, for a
+fast state near the top of the table far above the box. The table is extended there only
+so that an evaluation stays finite; that extension is acausal ($c_s^2 \approx 1.1$ just
+above $\rho_{\max}$ even after a causal repair), and the monotonicity argument above
+needs $c_s^2\tanh^2 w < 1$: at fixed $s$, $\partial\phi/\partial w\,\cosh^2 w \ge
+1 - c_s^2\tanh^2 w$ for $\phi = \tanh w - V$, so every crossing rises, and the root is
+unique, wherever $c_s^2v^2 < 1$. Above the box the inner solve found extra roots, and the
+fallback failed on states whose solution inside the box was unique. Since 2.0.0 (ported
+from EntropyEOS.jl 2.2) every iterate keeps $w \ge w_{\rm floor} =
+\operatorname{acosh}(D/\rho_{\max})$ — the cold seed's passes, the Newton, the inner
+solve and the bracket scan alike — so the EOS is never evaluated above the box
+(`detail::c2p_w_floor()`, with $\rho_{\max}$ widened by `kFaceSlack` so a state the
+policy writes onto that face solves again; `c2p_above_floor()` is an acosh-free
+sufficient test for the hot path). Where the inner solve would bisect towards the face
+with the root below its iterate, it tests the face once and stops there if the root lies
+beyond; the scan solves its least entropy first and stops unbracketed if that root lies
+beyond the face, since on the face $\phi$ rises with $s$. A state whose solution lies
+above the box is then not solved: `con2prim` reports `failed_no_bracket` and
+`con2prim_safe` projects it onto the $\rho_{\max}$ face (§11). The low-density side stays
+open: that extension is causal by design, and converged states legitimately live there.
+The adapter design's rule of extension plus flag, never a clamp (`eos-adapter-F-to-U.md`
+§7), is about an EOS evaluated at a clamped point, whose zero derivatives stall Newton;
+it does not forbid a search that evaluates the EOS only inside the box. EntropyEOS.jl
+measured the effect on 32,768 states per table (its `CODE.md`, "Deliberate deviations
+from the C++"): failures on states with $D > \rho_{\max}$ 178 → 0 on a hybrid polytrope
+and 84 → 0 on causally repaired LS220, and cold solves 18–32% cheaper.
+
+### 9.2 Two stages (2.0.0)
+
+A warp runs as long as its slowest state, and about 2% of cold states on a real table need
+the fallback, at many times a Newton solve's cost. So `con2prim` is a first stage,
+`con2prim_start()` (the cold seed and the Newton), and a second, `con2prim_finish()` (the
+fallback); likewise `con2prim_safe_start()`/`_finish()` (§11). A GPU caller runs the first
+over every state, compacts the indices of those not `is_done()`, and runs the second
+over only those; `con2prim()` is the two in sequence, bit for bit. The hand-off is not
+the iterate but `Con2PrimStage{s, w, u, iters_newton, converged}`, the $(s, w)$ and the
+warm start that reproduce it exactly, since the residual evaluation is pure: one extra
+EOS evaluation per pending state. On an H200 this made cold `con2prim` 1.8–2.7 times
+faster on the real tables in EntropyEOS.jl; the C++ GPU measurement is pending (CODE.md
+"M5 empirical findings").
+
+### 9.3 The cold seed recovers $s$ by one T-solve (2.0.0)
+
+The M3d cold seed (CODE.md "M3") iterates exact relations with only the pressure lagged,
+and each pass recovers $s$ from the internal energy $\epsilon$ that the $\tau$-identity
+gives. 1.x did that by a safeguarded Newton in $s$, each step a full `evaluate()` with a
+temperature solve of its own, which made the seed most of a cold solve's cost. Since
+2.0.0 a tabulated EOS solves its energy field $L(u) = \log_{10}(\epsilon + \text{shift})$
+for $u$ at the pass's $(\rho, Y_e)$ and samples the entropy there, one temperature solve
+per pass (`EntropyEOSView::entropy_from_energy()`; the free-energy view has its own,
+`eos-free-energy.md` §2.3); the analytic EOSs, whose `evaluate()` is closed-form, keep
+the nested solve (`detail::entropy_from_energy_generic`, capped by `seed_s_iters`). The
+seed lands elsewhere than 1.x's, and with three passes it sent more states to the
+fallback, so `Con2PrimOptions::seed_passes` defaults to 5 (was 3). With the T-solve's own
+seed table (CODE.md "M5a"), cold con2prim fallbacks on the real tables went from 6–24 to
+0–13 per 2,000 states and cold throughput rose 4–7 times (CODE.md "M5 empirical
+findings").
+
 ## 10. Why this should work well
 
 Rapidity makes the iterate space free of kinematic constraints and well conditioned at both
@@ -201,16 +262,134 @@ converge in 1–2 Newton steps. $Y_e$ is exact and outside the iteration. The ke
 fixed-size $2\times2$ Newton with analytic Jacobian and bracketed fallback: branch-light
 and fixed-iteration-friendly, i.e. GPU-suitable.
 
-## 11. Failure modes and policies (to decide)
+## 11. Failure modes and the state policy
 
-Invalid conserved states from evolution error need detection and a repair policy
-(rescale $S_i$, adjust $\tau$, atmosphere reset) — the natural validity test here is
-whether the outer bracket $[s_{\min}, s_{\max}]$ contains a sign change of $f_2$ after the
-inner solve, plus a $w_{\max}$ (equivalently $W_{\max}$) cap. Entropy leaving the table
-range must be clamped and flagged, and the low-density side needs an atmosphere
-prescription plus a table extension below $\rho_{\min}$. The $B \to 0$ and $S \to 0$
-limits are smooth in the formulas above but should be implemented branch-free
-(e.g. $S_\parallel$ via $S_iB^i$ with a guarded $|B|$, $S_\perp^2$ clamped at 0).
+Invalid conserved states from evolution error need detection and a repair policy. 1.x
+had one policy layer in `con2prim_safe()` that both projected a state into range and
+replaced it by the atmosphere, with collapse ceilings on $D$ and $\tau$. Mixing the two
+cost: the flags reported facts for some repairs and decisions for others, an energy above
+the hottest state was treated as a collapse even in a hot near-vacuum cell (which blew up
+TreeGRRMHD's magnetized atmosphere tubes), and an atmosphere reset discarded the clamps
+that preceded it. Since **2.0.0** the never-fails path has two levels, ported from
+EntropyEOS.jl 2.0 and 2.5, whose `CODE.md` "State policy" has the measurements behind
+the design (code: `core/state_policy.hpp`, `core/faces.hpp`; the 1.x API changes are
+listed in CODE.md "M5c"):
+
+```cpp
+out = con2prim_safe(eos, in, opts, proj);       // level 1: projection (mechanics)
+out = apply_policy(eos, in, out, proj, pol);    // level 2: physics, replaceable
+```
+
+The $B \to 0$ and $S \to 0$ limits are smooth in the formulas above and are implemented
+branch-free ($S_\parallel$ via $S_iB^i$ with a guarded $|B|$, $S_\perp^2$ clamped at 0).
+
+### 11.1 The valid range
+
+`ProjectionOptions` describes it: $\rho \in [\rho_{\min}, \rho_{\max}]$,
+$Y_e \in [y_{lo}, y_{hi}]$ (the table's range), $s \in [s_{\min}(\rho, Y_e),
+s_{\max}(\rho, Y_e)]$ (the physical window, `srange()`), $w \le w_{\rm cap}$. Unset fields
+default to the EOS's density box and $W \le 100$ (`default_projection(eos, rho_min)`).
+$w \ge 0$ is not a face: $w$ is a magnitude. Each face is tested with the slack
+`kFaceSlack` $= 10^{-7}$ (relative to the window's width for $s$, to the value for $\rho$
+and $w$; one ulp for $Y_e$), so that a state written exactly onto a face is a fixed
+point: a re-solve returns it only to the solver's conditioning.
+`inside_window(eos, rho, s, ye)` is the $Y_e$ and $s$ part of the test, for states an
+application makes itself (reconstruction): every state `con2prim_safe()` returns passes
+it.
+
+### 11.2 Level 1: projection
+
+`con2prim_safe()` returns the valid state closest to the input and flags each face that
+was active; it never writes the atmosphere and has no notion of collapse. "Closest" has
+no metric ($D$, $S$, $\tau$ have different units), so each face fixes one primitive and
+frees one conservative, and moves it one way — change as little as possible, and prefer
+removing over adding:
+
+| bit | flag | face | what gives way |
+|---|---|---|---|
+| 11 | `flag_pol_rho_floored` | $\rho_{\min}$ | $S$ lowered to $w = \operatorname{acosh}(D'/\rho_{\min})$, $D$ raised to $D' = \max(D, \rho_{\min})$ |
+| 12 | `flag_pol_rho_ceiled` | $\rho_{\max}$ | $D$ lowered |
+| 13, 14 | `flag_pol_ye_floored`, `_ceiled` | $y_{lo}$, $y_{hi}$ | $D_Y = Y_e D$ with $Y_e$ clamped |
+| 15 | `flag_pol_s_floored` | $s_{\min}$ | $\tau$ raised |
+| 16 | `flag_pol_s_ceiled` | $s_{\max}$ | $\tau$ lowered |
+| 17 | `flag_pol_w_ceiled` | $w_{\rm cap}$ | $S$ lowered |
+
+Everything a row does not name is kept to the solver's tolerance; where $S$ is lowered it
+is scaled, not turned. Two outcomes are not projections: `flag_pol_nonfinite` (bit 9: a
+non-finite input, $D \le 0$ or $B^2 < 0$) and `flag_pol_not_converged` (bit 10: the solve
+failed, but the diagnosis finds a valid state inside the range). Both return a fixed
+valid state ($\rho_{\min}$, at rest, $s_{\min}$) only so that a kernel never propagates
+NaN; level 2 is expected to replace it.
+
+Which faces are active is decided by one rule: the active set is the one in which every
+active face moves its freed conservative the way the table says. Only a state inside
+every face is taken from `con2prim`; anything else goes to a diagnosis, so that a
+converged and a failed solve of neighbouring states project alike:
+
+1. non-finite input; then the $Y_e$ faces, which decouple;
+2. faces decided by $D$ alone: $D < \rho_{\min}$ (at rest at $\rho_{\min}$, $\tau$ kept);
+   $D > \rho_{\max}\cosh w_{\rm cap}$ (the $\rho_{\max}$ face);
+3. the solve; converged inside every face, the input comes back bit for bit;
+4. the diagnosis, on the rapidities $[w_{lo}, w_{hi}]$ at which keeping $D$ leaves $\rho$
+   and $w$ in range, from the sign of $\phi = \tanh w - V$ on the two entropy edges at
+   both ends: every state keeping $D$ and $S$ too cold or dense ($\rho_{\max}$ face), too
+   hot or fast ($w_{hi}$ face), too cold at the cold end (the $s_{\min}$ edge's root, else
+   the $w_{hi}$ face), too hot at the hot end (the $s_{\max}$ edge's root, else the
+   $\rho_{\max}$ face); otherwise a face state that solves the input to tolerance, or
+   `flag_pol_not_converged`.
+
+The face solves (`core/faces.hpp`) are three one-dimensional problems: along an entropy
+edge, the $w$ that keeps $S$ (Illinois on $\phi$, which is what `c2p_f1_converged` tests,
+rather than on $f_1$, which is not monotone where $V > 1$); at fixed $\rho$ and $w$, the
+$s$ that keeps $\tau$; at fixed $\rho$ with $w$ following $S$, the same. Each is a
+bracketed find whose bracket lies inside the valid range, so whatever iterate it stops at
+is a valid state on its face. On a GPU every solver has one call site
+(EntropyEOS.jl's Metal kernel crashed its shader compiler when written with a solver call
+per branch).
+
+The contract, where the inner root is unique: a set face flag means that face was
+active and the state lies on it; `policy_flags == 0` means `cons` is the input bit for
+bit; every output is a fixed point under a warm re-solve; `check_con_state()` never
+reports a face `con2prim_safe()` does not set (its default mode is arithmetic only).
+Every output goes through primitives — the conservatives come out of `prim2con` — so
+`con2prim(returned cons)` reproduces the returned primitives by construction.
+`tests/test_state_policy.cpp` checks all of it (`policy_violations`, ported from Julia):
+0 violations in 1,000 random invalid states each on LS220 and DD2. Where the root is not
+unique — the acausal top of LS220 and SFHo, DD2's and SFHo's hottest edge near
+$10^7$ g cm⁻³, DD2's and SFHo's cold edge at $10^9$–$10^{11}$ — level 1 promises only
+validity and the fixed point; EntropyEOS.jl measured those regions and showed the 1.2.0
+repair removes the first two.
+
+`project_prim_state()` is the same projection on primitives, every face a plain clamp
+with the same slack; `check_prim_state()` reports what it would change.
+
+### 11.3 Level 2: physics
+
+`apply_policy(eos, in, out, proj, pol)` takes the input, level 1's output and both
+levels' options, and may replace the state by another valid one; it keeps level 1's bits
+and adds `flag_pol_atmosphere` (bit 8) when it does. The reference implementation writes
+the atmosphere — at rest, at $\rho_{\min}$, with `PolicyOptions::s_atm` (default the
+window's minimum) and `ye_atm` (default the input's) — on `flag_pol_rho_floored`, for
+$D <$ `atm_trigger`$\cdot\rho_{\min}$ (default 1.01), on `flag_pol_nonfinite` and
+`flag_pol_not_converged`, and on `flag_pol_rho_ceiled` if `collapse_to_atmosphere`. An
+application with other rules (TreeGRRMHD puts any state with added rest mass at rest)
+replaces the function rather than configuring it.
+
+For an input just above $\rho_{\min}$, level 1 solves and level 2 then writes the
+atmosphere regardless; on a table those are most of a run's atmosphere and among its
+dearest recoveries (TreeGRRMHD measured 32–41 µs on DD2, against about 1 µs for the
+atmosphere's own evaluation). `policy_decides(eos, in, proj, pol)` says whether an input
+is one of them, and `policy_atmosphere()` then gives `apply_policy`'s output without
+the solve, bit for bit in state, conservatives and `EOSPoint`.
+
+### 11.4 Flags
+
+The policy bits are 8–17, contiguous (`flag_pol_any`); bits 6–7 stay reserved for solver
+flags. Level 2's bit comes first, then the two outcomes that are not projections, then
+the faces in the order $\rho$, $Y_e$, $s$, $w$, FLOORED for a lower and CEILED for an upper
+bound. `flag_cs2_acausal` and `flag_cs2_nonpositive` (what the evaluation returned, like
+bits 0–5) are bits 18 and 19. The numbering and the names are EntropyEOS.jl's, so a
+flag word means the same in both implementations.
 
 ## 12. Deliverables and test plan
 
@@ -243,7 +422,10 @@ limits are smooth in the formulas above but should be implemented branch-free
 6. Fallback philosophy: nested scheme of §9, or additionally an evolved auxiliary entropy
    for guesses/rescue, or adapt RePrimAnd's master function to $U(\rho,s,Y_e)$ calls?
 7. Atmosphere/floors and sub-$\rho_{\min}$ table extension: whose responsibility —
-   con2prim or the caller?
+   con2prim or the caller? *Answered in 2.0.0 (§11):* the library projects onto the
+   floors (level 1) and offers a reference atmosphere (level 2), which the caller
+   replaces with its own rules; the table extension below $\rho_{\min}$ is the
+   adapter's (`eos-adapter-F-to-U.md` §7).
 8. Target order: CPU Julia prototype first, then CUDA port for the GPU GRMHD code?
 9. Policy values: $W_{\max}$, tolerances (relative to $\tau$), maximum iteration counts
    for fixed-cost GPU execution.

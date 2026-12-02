@@ -374,3 +374,15 @@ justify per-table defaults. `cs2_ext_cap`, the adapter's extension-tail cap that
 was set to "match `cs2_cap`" (`eos-causal-tail.md`), stays 0.99: it is a separate
 mechanism, and lowering it has not been measured.
 
+## 12. Amendment (2.0.0, M5f): a first-law stage after the cap
+
+Since 2.0.0 `repair_table()` runs one more stage after the causal cap: the first-law
+refit (`RepairOptions::first_law_refit`, on by default), which changes entropy steps
+where a column's energy and entropy contradict $d\epsilon = T\,ds$. It runs under a
+guard that re-runs the monotonicity stages and this cap on a copy and keeps only edits
+they would leave alone and that grow no (4,4,4) monotonicity or $c_s^2$ count. So the
+cap's outcome on every table is unchanged or slightly better (SRO: $c_s^2 \ge 1$
+samples 5,118 → 5,109), and the repair remains a one-run fixed point. The default
+form edits only `entropy`, never `logenergy`, so the cap never has anything to redo
+after it. Design and measurements: `eos-free-energy.md` §8.1; `--no-first-law-refit`
+reproduces the 1.3.0 repair.

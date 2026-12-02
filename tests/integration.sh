@@ -229,9 +229,13 @@ fi
 # The stage edits "logenergy" only -- "entropy" must never gain an entry from
 # it. The log lists every changed value as "<field> (irho,jT,kYe) old -> new",
 # so a run with the stage off must produce exactly the same entropy entries.
+# Both runs pin the 2.0.0 first-law refit off: it edits entropy after the
+# cap, and its guard's choices depend on what the cap did.
+expect_exit 1 "$REPAIR" "$T/dirty.h5" "$T/dirty_rep_norefit.h5" --no-first-law-refit \
+  --log "$T/dirty_repair_norefit.log"
 expect_exit 1 "$REPAIR" "$T/dirty.h5" "$T/dirty_rep_nocap.h5" --no-causal-cap \
-  --log "$T/dirty_repair_nocap.log"
-s_with=$(grep -cE '^entropy \(' "$T/dirty_repair.log" || true)
+  --no-first-law-refit --log "$T/dirty_repair_nocap.log"
+s_with=$(grep -cE '^entropy \(' "$T/dirty_repair_norefit.log" || true)
 s_without=$(grep -cE '^entropy \(' "$T/dirty_repair_nocap.log" || true)
 if [ "$s_with" = "$s_without" ]; then
   echo "PASS: causal-cap changed no entropy value ($s_with entropy entries with and without it)"

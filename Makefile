@@ -125,7 +125,8 @@ repair-tables: tools
 #   nvcc -O2 -std=c++17 -arch=sm_90 --expt-relaxed-constexpr -I. \
 #     tests/test_device_cuda.cu entropy_eos/host/table.cpp \
 #     entropy_eos/host/synthetic.cpp entropy_eos/host/bspline_fit.cpp \
-#     entropy_eos/host/adapter_build.cpp -o tests/test_device_cuda
+#     entropy_eos/host/adapter_build.cpp entropy_eos/host/free_energy_build.cpp \
+#     entropy_eos/host/composition_build.cpp -o tests/test_device_cuda
 NVCC ?= nvcc
 GPU_ARCH ?= sm_90
 NVCCFLAGS ?= -O2 -g -std=c++17 -arch=$(GPU_ARCH) --expt-relaxed-constexpr
@@ -135,7 +136,8 @@ NVCCFLAGS ?= -O2 -g -std=c++17 -arch=$(GPU_ARCH) --expt-relaxed-constexpr
 # links $(LIB) and its -lhdf5. (No OpenMP flags: the pragmas in these TUs are
 # _OPENMP-guarded, and the one-off serial fit costs seconds.)
 DEVICE_TEST_HOST_SRCS = entropy_eos/host/table.cpp entropy_eos/host/synthetic.cpp \
-	entropy_eos/host/bspline_fit.cpp entropy_eos/host/adapter_build.cpp
+	entropy_eos/host/bspline_fit.cpp entropy_eos/host/adapter_build.cpp \
+	entropy_eos/host/free_energy_build.cpp entropy_eos/host/composition_build.cpp
 
 # ($(HDRS) is a dependency, not an input: the recipe names its sources
 # explicitly rather than using $^, which would hand the headers to nvcc.)

@@ -317,12 +317,26 @@ TEST_CASE("first_law_bracket and free_energy_rising") {
   CHECK(find(rc, "free_energy_rising")->n_evaluated == clean.nrho() * clean.nye());
 
   const eeos::RawTable dirty = eeos::make_synthetic_table(eeos::dirty_synthetic_options());
-  const eeos::CheckReport rd = eeos::check_table(dirty);
+  eeos::CheckOptions all;
+  all.worst_n = 100000; // every violation in the worst lists
+  const eeos::CheckReport rd = eeos::check_table(dirty, all);
   const eeos::CheckClassResult *b = find(rd, "first_law_bracket");
   const eeos::CheckClassResult *r = find(rd, "free_energy_rising");
   CHECK(b->count > 0);
-  CHECK(r->count == 12);
-  for (const auto &loc : r->worst) CHECK(loc.irho <= 3);
+  // Phi rises in the 4 x 3 columns of the negative-entropy corner
+  // (OffsetDefect, irho 0-3, kYe 0-2) and in the 3 x 2 columns of the
+  // positive low-entropy patch (LowEntropyDefect, irho 22-24, kYe 6-7).
+  CHECK(r->count == 12 + 6);
+  for (const auto &loc : r->worst) {
+    const bool corner = loc.irho <= 3 && loc.kYe <= 2;
+    const bool patch = loc.irho >= 22 && loc.irho <= 24 && loc.kYe >= 6 && loc.kYe <= 7;
+    CHECK((corner || patch));
+  }
+  // The patch's coldest intervals break the bracket too (theta >> 1).
+  size_t in_patch = 0;
+  for (const auto &loc : b->worst)
+    if (loc.irho >= 22 && loc.irho <= 24 && loc.kYe >= 6 && loc.kYe <= 7 && loc.jT <= 2) ++in_patch;
+  CHECK(in_patch > 0);
   size_t sum = 0;
   for (const auto &bin : b->breakdown) sum += bin.count;
   CHECK(sum == b->count);

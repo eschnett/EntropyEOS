@@ -314,27 +314,55 @@ struct RepairOptions {
   // Both run last, after the causal cap, and act per (rho, Ye) column on the
   // free energy Phi_j = eps_j - m_j s_j, m_j = T_j MeV/m_B (check_table()'s
   // first_law_bracket / free_energy_rising diagnostics; eos-free-energy.md
-  // S5 has the measurements). Off by default: they edit a table that the
-  // two-field adapter does not need edited.
+  // S5 has the measurements). Treatment 2 is ON by default since 2.0.0
+  // (Erik's decision: first-law consistency wins for every table, at the
+  // price of the entropy edits it makes); treatment 1 stays opt-in.
   //
   // free_energy_monotone (treatment 1): where Phi rises with T by more than
-  // rounding, project the column's Phi onto non-increasing sequences
-  // (pool-adjacent-violators) and write back eps := Phi' + m s, i.e. an edit
-  // of "logenergy" alone. Removes free_energy_rising; leaves the first-law
-  // bracket as it is.
+  // its rounding (per row), project the column's Phi onto non-increasing
+  // sequences (pool-adjacent-violators, then strictly decreasing by a few
+  // rounding units) and write back eps := Phi' + m s at the rows that
+  // changed, i.e. an edit of "logenergy" alone. A column whose new eps
+  // would not increase in T by at least min_slope_logenergy per step is
+  // left alone and counted (FreeEnergySummary::columns_monotone_skipped):
+  // where s is small or negative Phi legitimately rises (dPhi/dm = -s), and
+  // no edit of eps alone can make it fall. Removes free_energy_rising from
+  // the columns it edits; leaves the first-law bracket as it is.
   bool free_energy_monotone = false;
 
-  // first_law_refit (treatment 2): where a column violates the first-law
-  // bracket or Phi rises, refit it to a concave, non-increasing Phi (PAVA on
-  // the interval slopes g_j = dPhi/dm, weighted by dm, then g <= 0 and
-  // strictly decreasing), offset to the column's own Phi in the least-squares
-  // sense, and move each node's entropy the least amount into
-  // [-g_{j-1}, -g_j]; eps := Phi' + m s'. Then the bracket holds exactly at
-  // every interval: a physics edit of "entropy" and "logenergy" together.
-  bool first_law_refit = false;
+  // first_law_refit (treatment 2): make columns that violate the first-law
+  // bracket (theta outside [0, 1] beyond its rounding noise) obey it. Two
+  // forms (first_law_entropy_only):
+  //
+  //  - entropy only (default): keep the energy; in each violating interval
+  //    set the entropy step to the one that puts theta at the nearest point
+  //    of [0.01, 0.99] (ds = deps/(m_j + theta dm)), and sum the entropy
+  //    down from the column's hottest row, so that rows above the highest
+  //    violating interval keep their values. An edit of "entropy" alone.
+  //  - concave Phi (first_law_entropy_only = false; the WP5 prototype): refit
+  //    the column to a concave, non-increasing Phi (PAVA on the interval
+  //    slopes g_j = dPhi/dm, weighted by dm, then g <= 0 and strictly
+  //    decreasing by a thousand rounding units per interval), offset to the
+  //    column's own Phi in the least-squares sense, move each node's entropy
+  //    the least amount into [-g_{j-1}, -g_j], and set eps := Phi' + m s'.
+  //    Also triggered by a rising Phi; edits "entropy" and "logenergy".
+  //
+  // Either way the bracket then holds at every interval of an edited column.
+  // Left alone and counted (FreeEnergySummary::columns_refit_skipped): a
+  // column whose new s (or eps) would not increase in T by
+  // min_slope_entropy (min_slope_logenergy) per step or whose new s would be
+  // negative, and any column with negative entropy (the handoff's choice for
+  // that corner: crop it or leave it). repair_table() runs the refit last,
+  // under a guard that keeps only edits the earlier stages would leave alone
+  // and that grow no audited count (repair.cpp, first_law_stage()). Default true since 2.0.0;
+  // false pins the 1.x repair (eos_repair --no-first-law-refit). Needs
+  // m_B_g below.
+  bool first_law_refit = true;
+  bool first_law_entropy_only = true;
 
   // The baryon mass both stages use for m_j (the table's convention, as
-  // BuildOptions::m_B_table_g).
+  // BuildOptions::m_B_table_g). Since first_law_refit is on by default the
+  // repair is no longer m_B-independent: SRO-style tables need m_n.
   double m_B_g = m_amu_g;
 };
 
@@ -586,10 +614,30 @@ struct RepairResult {
   struct FreeEnergySummary {
     bool ran_monotone = false, ran_refit = false;
     size_t columns_monotone = 0, columns_refit = 0; // columns edited by each
+    // Columns each stage would have edited but left alone, because the new
+    // eps would not have increased in T (see RepairOptions).
+    size_t columns_monotone_skipped = 0, columns_refit_skipped = 0;
     // Before and after both stages, over the whole table (check_table()'s
     // definitions): intervals with theta outside [0, 1], columns where Phi rises.
     size_t bracket_before = 0, bracket_after = 0;
     size_t rising_before = 0, rising_after = 0;
+    // The guard (repair_table()'s first-law stage): columns a stage edited
+    // but the guard turned down, because the earlier stages would have
+    // changed them again or an audited count (the (4,4,4) fu-violations,
+    // c_s^2) would have grown -- counted in the last (non-accepting) round;
+    // rounds run, re-runs of the earlier stages, and whether the last round
+    // accepted nothing (the fixed-point condition).
+    size_t columns_monotone_rejected = 0, columns_refit_rejected = 0;
+    int guard_rounds = 0, guard_checks = 0, guard_stage_runs = 0;
+    bool guard_converged = false;
+    // The guard's audited totals (samples at (4,4,4)) on the earlier stages'
+    // output and on the result: fu <= floor per field (with the 3D stage
+    // on), c_s^2 >= cs2_max, and c_s^2 <= 0 or indeterminate (with the
+    // causal cap on). None can grow.
+    size_t mono_entropy_before = 0, mono_entropy_after = 0;
+    size_t mono_logenergy_before = 0, mono_logenergy_after = 0;
+    size_t cs2_violations_before = 0, cs2_violations_after = 0;
+    size_t cs2_bad_before = 0, cs2_bad_after = 0;
   };
   FreeEnergySummary free_energy;
 

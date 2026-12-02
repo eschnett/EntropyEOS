@@ -138,17 +138,30 @@ void print_usage(std::ostream &os) {
         "                      (RepairOptions::spline_safe_3d = false). On by\n"
         "                      default.\n"
         "  --no-causal-cap     skip the causal-cap stage\n"
-        "  --free-energy-monotone  2.0.0, opt-in: make the free energy\n"
-        "                      Phi = eps - T s non-increasing in T per column by\n"
-        "                      editing logenergy (RepairOptions::free_energy_monotone)\n"
-        "  --first-law-refit   2.0.0, opt-in: refit columns that violate the first-law\n"
-        "                      bracket to a concave non-increasing Phi, editing\n"
-        "                      entropy and logenergy (RepairOptions::first_law_refit)\n"
-        "  --m-B GRAMS         the table's baryon mass for those two stages (default\n"
-        "                      the amu; SRO tables use 1.67492749804e-24)\n"
         "                      (RepairOptions::causal_cap = false); the table's\n"
         "                      acausal high-density corner then passes through\n"
         "                      unchanged. On by default.\n"
+        "  --free-energy-monotone  2.0.0, opt-in: make the free energy\n"
+        "                      Phi = eps - T s non-increasing in T per column by\n"
+        "                      editing logenergy; columns where eps would stop\n"
+        "                      increasing are skipped and counted\n"
+        "                      (RepairOptions::free_energy_monotone)\n"
+        "  --no-first-law-refit  skip the first-law refit, which is ON by default\n"
+        "                      since 2.0.0: in columns that violate the first-law\n"
+        "                      bracket the entropy steps are moved into it (energy\n"
+        "                      kept); columns with negative entropy or where s would\n"
+        "                      stop increasing are skipped, and a guard keeps only\n"
+        "                      edits the other stages would leave alone and that\n"
+        "                      grow no (4,4,4) or c_s^2 audit count\n"
+        "                      (RepairOptions::first_law_refit = false pins the 1.x\n"
+        "                      repair). --first-law-refit is accepted and changes\n"
+        "                      nothing.\n"
+        "  --first-law-concave the refit's other form: a concave non-increasing Phi,\n"
+        "                      editing entropy and logenergy\n"
+        "                      (RepairOptions::first_law_entropy_only = false)\n"
+        "  --m-B GRAMS         the table's baryon mass, used by the first-law refit\n"
+        "                      and --free-energy-monotone (default the amu; SRO and\n"
+        "                      APR tables use 1.67492749804e-24)\n"
         "  --cs2-cap X         target slope of the causality projection, in\n"
         "                      units of c^2 (RepairOptions::cs2_cap; default\n"
         "                      0.95 -- deliberately below the audit threshold\n"
@@ -200,7 +213,8 @@ struct ParsedArgs {
   bool no_spline_safe_3d = false;
   bool no_causal_cap = false;
   bool free_energy_monotone = false;
-  bool first_law_refit = false;
+  bool first_law_refit = true;
+  bool first_law_concave = false;
   bool have_m_B = false;
   double m_B = 0.0;
   bool have_cs2_cap = false;
@@ -266,6 +280,10 @@ bool parse_args(const std::vector<std::string> &args, ParsedArgs &out) {
       out.free_energy_monotone = true;
     } else if (a == "--first-law-refit") {
       out.first_law_refit = true;
+    } else if (a == "--no-first-law-refit") {
+      out.first_law_refit = false;
+    } else if (a == "--first-law-concave") {
+      out.first_law_concave = true;
     } else if (a == "--m-B") {
       if (i + 1 >= args.size()) {
         std::cerr << "eos_repair: option '--m-B' requires a value\n\n";
@@ -532,6 +550,7 @@ int main(int argc, char **argv) {
     }
     repair_opts.free_energy_monotone = pa.free_energy_monotone;
     repair_opts.first_law_refit = pa.first_law_refit;
+    repair_opts.first_law_entropy_only = !pa.first_law_concave;
     if (pa.have_m_B) {
       repair_opts.m_B_g = pa.m_B;
     }

@@ -1,7 +1,9 @@
 # EOS Adapter: $F(\rho, T, Y_e) \to U(\rho, s, Y_e)$ — Design Notes
 
-Draft v0.1, August 24, 2026. Companion to `con2prim-entropy-rapidity.md` (this is its
-deliverable 1). Working document; everything is up for iteration.
+Draft v0.1, August 24, 2026; §9, §11 and §12 updated for 2.0.0 on December 1, 2026.
+Companion to `con2prim-entropy-rapidity.md` (this is its deliverable 1) and, since 2.0.0,
+to `eos-free-energy.md` (the §9.4 refit, implemented). Working document; everything is
+up for iteration.
 
 ## 1. Problem statement
 
@@ -382,6 +384,32 @@ feature. Alternatives, all built and validated against the reference adapter:
    truth; then benchmark 1 vs 2 for the GPU port and promote whichever meets the accuracy
    audit — likely 2, with 1 as the fallback if the double interpolation layer is too
    lossy.
+
+   **Measured since (2026-12-01): neither.** Both alternatives were built and measured
+   in EntropyEOSTables.jl (`~/src/jl/EntropyEOSTables.jl`, `HISTORY.md`; summarized in
+   its `HANDOFF-EntropyEOS-cpp.md`, section 5) with the half-resolution protocol that
+   `eos_test --level accuracy` now reproduces (CODE.md "M5d"), and **both lose the
+   pressure tail**. Errors are p99 of the relative pressure error against the full
+   table, where the reference adapter has 0.04 on SRO LS220:
+   - *A table indexed by an entropy coordinate* (item 2, with η(s) = asinh(s/s₀) or ln s
+     in place of a linear θ): p99 0.57–0.80, with up to 1.4% of points unphysical. The
+     cause is the physics, not the coordinate: in cold, dilute matter the entropy hardly
+     changes with T, so 5–8% of temperature intervals get less than a tenth of an η
+     cell, and no monotone relabelling of s can resolve them.
+   - *The thermal entropy log₁₀(s − s₀) as the index*: removes the crowding and has the
+     best medians, but p99 0.15; the per-column offset s₀ is as rough as the cold
+     entropy and reaches every temperature, and a smooth offset brings the crowding
+     back.
+   - *The tabulated inverse map* (item 1, the seed table used as the index): p99 0.22
+     (SRO LS220), 0.79 (DD2); the inverse is not monotone in entropy in 3–14% of
+     columns.
+
+   The on-the-fly inversion therefore stays the design. What survived of item 1 is a
+   **predictor**, not an index: since 2.0.0 the same kind of table (log₁₀ T on (x, η, Yₑ),
+   at half the table's resolution) seeds the cold T-solve, which still finds the exact
+   root, and takes it from about 9.4 to 2.7 iterations on the real tables (CODE.md
+   "M5a"). The other half of the GPU concern, the solve's cost per iteration, is what
+   the WP1 pencil addresses (CODE.md "M5a").
 4. **Orthogonal upgrade — consistent refit at the $F$ level.** If the Maxwell audits of
    §8/§10 show unacceptable inconsistency, fit a single free-energy potential
    $f(\rho, T, Y_e) = \epsilon - \hat T s$ to the table (Timmes–Swesty style) and *define*
@@ -391,13 +419,23 @@ feature. Alternatives, all built and validated against the reference adapter:
    columns. This slots in without changing anything downstream. Two caveats: (i) no
    standard format stores $f$, so it is assembled pointwise from the same two columns —
    the single-potential route reduces the number of *fitted* objects, not the number of
-   columns read; (ii) since $e, \sigma$ become first derivatives of $f$, the solver's
-   $U_{\rho\rho}, U_{\rho s}$ need **third** derivatives of $f$
-   ($\sigma_{TT} = -f_{\hat T\hat T\hat T}$), which a cubic spline cannot supply
-   continuously — the refit requires quintic ($C^4$) tensor-product splines
-   ($6^3$-point evaluation instead of $4^3$), exactly why the Helmholtz EOS of Timmes &
-   Swesty interpolates biquintically. The two-spline default needs only $C^2$ cubics
-   because it never differentiates a fitted quantity more than twice.
+   columns read; (ii) *corrected in 2.0.0:* a cubic spline is enough. This caveat used to
+   say that the refit needs quintic ($C^4$) splines, because the solver's
+   $U_{\rho\rho}, U_{\rho s}$ would need third derivatives of $f$
+   ($\sigma_{TT} = -f_{\hat T\hat T\hat T}$). That holds only if $\sigma := -f_T$ and
+   $e := f - Tf_T$ are formed first and fed into the two-field chain rule of §3.1.
+   Evaluated directly from $f$, the third derivatives cancel: with $T^*(\rho, s)$ the
+   root of $f_T = -s$,
+   $$U = f + T^*s,\quad U_s = T^*,\quad U_\rho = f_\rho,\quad
+     U_{ss} = -\frac{1}{f_{TT}},\quad U_{\rho s} = -\frac{f_{\rho T}}{f_{TT}},\quad
+     U_{\rho\rho} = f_{\rho\rho} - \frac{f_{\rho T}^2}{f_{TT}},$$
+   so only second derivatives of $f$ appear and $U$ is $C^2$ wherever $f$ is
+   (derivation in `eos-free-energy.md` §3). This refit is now implemented as the opt-in second view type `FreeEnergyEOSView` (CODE.md
+   "M5d"; design, the domain extensions it needed and its measurements in
+   `eos-free-energy.md`). It fits $\Phi = \hat\epsilon - \hat T\sigma$ with cubic
+   B-splines on the table's knots and evaluates $U$ from it directly. It is a different
+   potential wherever the table violates the first law: by more than 10% in pressure at
+   3% of repaired DD2's points and about 0.05% of SRO LS220's.
 
 ## 10. Audits and tests (build-time artifacts)
 
@@ -456,6 +494,14 @@ Warm-start state is threaded explicitly through arguments/returns (no hidden mut
 state); `evaluate` is pure, allocation-free, exception-free, and host/device-compilable —
 the con2prim kernel keeps `u_solved` in a register between its Newton iterations.
 
+Since 2.0.0 `EntropyEOSView` is one of several types with this interface: the opt-in
+free-energy view `FreeEnergyEOSView` (§9.4, `eos-free-energy.md`) and the closed-form
+`IdealGasEOS` and `HybridEOS` return the same `EOSPoint`, and `prim2con`, `con2prim` and
+the state policy are templates over the EOS type (the member list is in
+`core/analytic_eos.hpp`). A cold `evaluate` (`u_guess` NaN) starts from the seed table
+(§9.3), and `entropy_from_energy()` inverts the energy field for con2prim's cold seed
+(CODE.md "M5a").
+
 ## 12. Open questions
 
 1. Extension asymptotics: are the ideal-gas targets for the low-$\rho$ tail (§7) good
@@ -464,12 +510,27 @@ the con2prim kernel keeps `u_solved` in a register between its Newton iterations
 2. Consistency threshold: at what $\delta_T, \delta_p$ do we trigger the free-energy
    refit (§9.4)? Proposal: $10^{-3}$ RMS / $10^{-2}$ max over the region
    $\rho > 10^{10}\,$g cm⁻³.
+   *Data since 2.0.0:* `check_table()` measures the first law directly
+   (`first_law_bracket`: adjacent T points whose secant $\Delta\epsilon/\Delta s$ lies
+   outside the tabulated temperatures; `free_energy_rising`: columns where
+   $\epsilon - Ts$ rises with T). On the full tables the bracket fails at 16.3% of
+   intervals on LS220, 0.10% on SRO LS220, 19.7% on DD2 (19.8% repaired) and 19.2% on
+   SFHo, nearly all below 0.1 MeV; the free energy rises in 28.2% of DD2's columns,
+   20.8% of LS220's, 24.0% of SFHo's and 3.3% of SRO LS220's (its negative-entropy
+   corner). By that measure only SRO LS220 is consistent enough for the refit to define
+   the same potential as the two fields (CODE.md "M5 empirical findings";
+   `eos-free-energy.md` §6.3, §8). No threshold is set: the refit is an opt-in view, not
+   a triggered stage, and making a table consistent first is the job of the opt-in
+   repair stages of `eos-free-energy.md` §8.
 3. Monotone fitting: audit-loop smoothing (simple) vs. shape-constrained QP fit (clean) —
    decide after seeing how noisy real tables are under cubic B-splines.
 4. Quintic B-splines for a $C^2$-smooth Jacobian (vs. cubic's knot kinks in second
    derivatives): measure whether con2prim iteration counts care before paying for it.
-5. Retabulation grid ($\theta$ resolution, $s$ vs. $\log$-like spacing inside $\theta$)
-   for the GPU path — defer to benchmarks against the reference adapter.
+5. ~~Retabulation grid ($\theta$ resolution, $s$ vs. $\log$-like spacing inside $\theta$)
+   for the GPU path — defer to benchmarks against the reference adapter.~~ **Closed**
+   (2.0.0): every entropy-indexed retabulation measured loses the pressure tail, linear,
+   asinh, log or thermal-entropy spacing alike (§9.3), so there is no retabulation grid
+   to choose. The GPU path keeps the on-the-fly inversion, seeded and on a pencil.
 6. Should `evaluate` optionally skip second derivatives (residual-only calls in a
    line-search / bisection fallback) as a fast path?
 

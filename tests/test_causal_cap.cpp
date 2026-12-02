@@ -269,7 +269,13 @@ TEST_CASE("repair_table: causal-cap detects and removes a stiffened high-density
   RawTable table = eeos::make_synthetic_table(stiff_corner_options());
   RawTable reference = eeos::make_synthetic_table(stiff_corner_options());
 
-  const RepairResult r = eeos::repair_table(table, untrimmed());
+  // The cap in isolation: its one-sided edits of logenergy break the first
+  // law where they act, and the default first-law refit (2.0.0, run after
+  // the cap) then edits entropy there. Pinned off so this test keeps
+  // checking the cap's own invariants (only logenergy, only lowered).
+  RepairOptions opts = untrimmed();
+  opts.first_law_refit = false;
+  const RepairResult r = eeos::repair_table(table, opts);
   const RepairResult::CausalCapSummary &c = r.causal_cap;
 
   REQUIRE(c.ran);
@@ -374,10 +380,14 @@ TEST_CASE("repair_table: --no-causal-cap leaves the corner alone and never chang
   RawTable with_cap = eeos::make_synthetic_table(stiff_corner_options());
   RawTable without_cap = eeos::make_synthetic_table(stiff_corner_options());
 
-  RepairOptions off;
+  // The cap in isolation (see the test above): the first-law refit, which
+  // runs after the cap and reacts to its edits, is pinned off in both runs.
+  RepairOptions on;
+  on.first_law_refit = false;
+  RepairOptions off = on;
   off.causal_cap = false;
 
-  const RepairResult r_on = eeos::repair_table(with_cap);
+  const RepairResult r_on = eeos::repair_table(with_cap, on);
   const RepairResult r_off = eeos::repair_table(without_cap, off);
 
   CHECK_FALSE(r_off.causal_cap.ran);
@@ -498,12 +508,21 @@ TEST_CASE("repair_table: causal-cap reports, but never edits, the dirty preset's
   // Even on this messy table -- where the entropy WiggleDefect makes sigma
   // nearly flat in places and c_s^2 blows up in the resulting pockets -- the
   // stage must leave "entropy" byte-for-byte as the stage-free run does.
+  // (Compared with the first-law refit pinned off in both runs: the refit,
+  // 2.0.0, edits entropy after the cap, and its guard's choices depend on
+  // what the cap did.)
+  RawTable cap_only = eeos::make_synthetic_table(eeos::dirty_synthetic_options());
+  RepairOptions on;
+  on.first_law_refit = false;
+  eeos::repair_table(cap_only, on);
   RawTable no_cap = eeos::make_synthetic_table(eeos::dirty_synthetic_options());
-  RepairOptions off;
+  RepairOptions off = on;
   off.causal_cap = false;
   const RepairResult first_off = eeos::repair_table(no_cap, off);
-  CHECK(table.field("entropy") == no_cap.field("entropy"));
-  CHECK(count_entries_for(first, "entropy") == count_entries_for(first_off, "entropy"));
+  CHECK(cap_only.field("entropy") == no_cap.field("entropy"));
+  // With the refit on (the default above) entropy differs from the cap-free
+  // run only where the refit edited it.
+  CHECK(count_entries_for(first, "entropy") >= count_entries_for(first_off, "entropy"));
 
   const std::vector<double> after_first = table.field("logenergy");
   const RepairResult second = eeos::repair_table(table);

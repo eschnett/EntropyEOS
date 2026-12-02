@@ -127,7 +127,8 @@ TEST_CASE("composition: the edge of the heavy nuclei, and table identity") {
         A[tbl.index(i, j, k)] = 4.0;
       }
   const EntropyEOS eos = build_entropy_eos(tbl);
-  const CompositionView cv = build_composition(tbl, eos).view();
+  const CompositionTable comp = build_composition(tbl, eos);
+  const CompositionView cv = comp.view();
   const double edge = static_cast<double>(tbl.nrho() / 2);
   std::mt19937 rng(9);
   std::uniform_real_distribution<double> U(0, 1);
