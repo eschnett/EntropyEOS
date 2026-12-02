@@ -107,6 +107,28 @@ EEOS_HOST_DEVICE inline void fe_derive_seam(const BsplineEval3D3 &e, real That, 
   L.fuu = ep_uu * iE - lam * L.fu * L.fu;
 }
 
+// Phi_uuu made continuous in u for the x-bands (2.0.0 review B1). The cubic's
+// Phi_uuu is constant on each u cell and jumps at every u knot. In U_rho_rho and
+// U_rho_s its coefficient is zero only while eps_u/sigma_u keep their seam values;
+// the x-tail extends those but freezes sigma_uu and L_uu, so off the seam every u
+// knot would put a jump into c_s^2 that grows with depth into the band. This
+// returns the piecewise-linear interpolant of knot values: at an interior knot the
+// mean of its two cells' Phi_uuu, at u_lo and u_hi the end cell's own value (what
+// the corners' seam samples use, so the x-band joins them continuously). At the
+// seam itself the coefficient is zero, so U stays C2 across x_lo and x_hi.
+EEOS_HOST_DEVICE inline real fe_fuuu_continuous(const BsplineView3 &v, real x, real u, real y, real fuuu_here) {
+  const BsplineCell cu = bspline_cell(u, v.u0, v.hu, v.nu);
+  const int j = cu.i;
+  const real t = cu.t < real(0) ? real(0) : (cu.t > real(1) ? real(1) : cu.t);
+  const real c_mid = fuuu_here;
+  const real c_below = j > 0 ? bspline_eval3_d3(v, x, v.u0 + (static_cast<real>(j) - real(0.5)) * v.hu, y).fuuu : c_mid;
+  const real c_above =
+      j + 1 < v.nu - 1 ? bspline_eval3_d3(v, x, v.u0 + (static_cast<real>(j) + real(1.5)) * v.hu, y).fuuu : c_mid;
+  const real k_lo = real(0.5) * (c_below + c_mid);
+  const real k_hi = real(0.5) * (c_mid + c_above);
+  return (real(1) - t) * k_lo + t * k_hi;
+}
+
 } // namespace detail
 
 // Device-portable POD view of a built FreeEnergyEOS (host/free_energy_build.hpp).
@@ -185,7 +207,9 @@ struct FreeEnergyEOSView {
   EEOS_HOST_DEVICE void ext_samples(real x, real u, real y, bool want_L, BsplineEval3 &sig, BsplineEval3 &L) const {
     const real xs = detail::aeval_clamp(x, x_lo, x_hi);
     const real us = detail::aeval_clamp(u, u_lo, u_hi);
-    const BsplineEval3D3 e = bspline_eval3_d3(phi, xs, us, y);
+    BsplineEval3D3 e = bspline_eval3_d3(phi, xs, us, y);
+    // In a pure x-band (u inside the box) the seam slides along u across knots.
+    if ((x < x_lo || x > x_hi) && u >= u_lo && u <= u_hi) e.fuuu = detail::fe_fuuu_continuous(phi, xs, us, y, e.fuuu);
     BsplineEval3 sb, Lb;
     detail::fe_derive_seam(e, That(us), shift_hat, inv_c2, sb, Lb);
     sig = detail::aeval_extend_from_seam(sb, phi.hx, phi.hu, x, u, sigma_ext_spec());

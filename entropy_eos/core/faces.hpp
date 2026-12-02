@@ -44,7 +44,7 @@ struct FaceState {
 // scales it rather than turning it.
 EEOS_HOST_DEVICE inline void velocity_direction(real S_par, real S_perp, real B2, real z, real &cos_vB, real &V) {
   const real sp = c2p_is_finite(S_par) ? S_par : real(0);
-  const real spp = (c2p_is_finite(S_perp) && S_perp > real(0)) ? S_perp : real(0);
+  const real spp = c2p_is_finite(S_perp) ? std::fabs(S_perp) : real(0); // |S_perp|, as the residuals
   cos_vB = real(0);
   V = real(0);
   if (z > real(0) && c2p_is_finite(z)) {
@@ -65,7 +65,7 @@ EEOS_HOST_DEVICE inline void velocity_direction(real S_par, real S_perp, real B2
 // the root is unique, and the bracket [0, y_hydro] guards the rounding.
 EEOS_HOST_DEVICE inline real w_from_momentum(real a, real S_par, real S_perp, real B2) {
   const real sp = S_par / a;
-  const real sq = (c2p_is_finite(S_perp) && S_perp > real(0)) ? S_perp / a : real(0);
+  const real sq = c2p_is_finite(S_perp) ? std::fabs(S_perp) / a : real(0); // |S_perp|, as the residuals
   const real b = B2 / a;
   const real sig2 = sp * sp + sq * sq;
   if (!(c2p_is_finite(sig2) && sig2 > real(0))) return real(0);

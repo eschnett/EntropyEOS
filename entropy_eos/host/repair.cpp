@@ -1984,7 +1984,9 @@ void free_energy_stages(RawTable &table, const RepairOptions &opts, RepairResult
             for (size_t j = 0; j < nT; ++j) S[table.index(i, j, k)] = s_new[j];
             ++sum.columns_refit;
             if (edited != nullptr) (*edited)[i + table.nrho() * k] |= 2;
-          } else if (below) {
+          } else {
+            // Also a bad column with no interval the rule acts on (noise in
+            // [0.25, 0.5), or only Phi rising): bad, but left alone.
             ++sum.columns_refit_skipped;
           }
         } else if (bad) {
@@ -2254,6 +2256,9 @@ void first_law_stage(RawTable &table, const RepairOptions &options, RepairResult
   RepairResult::FreeEnergySummary last;
   GuardCounts first_base;
   bool converged = false;
+  // Columns accepted in any round, so that a column kept in two rounds counts
+  // once in columns_monotone / columns_refit ("columns edited").
+  std::vector<char> ever(ncol, 0);
   for (int round = 0; round < kGuardRounds; ++round) {
     ++sum.guard_rounds;
     const GuardCounts base = guard_counts(X, options);
@@ -2340,7 +2345,6 @@ void first_law_stage(RawTable &table, const RepairOptions &options, RepairResult
       // window doubles every four checks, so that a long tail of small
       // problems still settles within kGuardChecks.
       std::vector<char> blamed(ncol, 0);
-      size_t n_blamed = 0;
       const int nr = static_cast<int>(nrho), ny = static_cast<int>(nye);
       for (int k = 0; k < ny; ++k)
         for (int i = 0; i < nr; ++i) {
@@ -2352,10 +2356,7 @@ void first_law_stage(RawTable &table, const RepairOptions &options, RepairResult
                 const size_t c = static_cast<size_t>(ii + nr * kk);
                 if (accepted[c]) {
                   found = true;
-                  if (!blamed[c]) {
-                    blamed[c] = 1;
-                    ++n_blamed;
-                  }
+                  blamed[c] = 1;
                 }
               }
             if (found) break;
@@ -2376,12 +2377,10 @@ void first_law_stage(RawTable &table, const RepairOptions &options, RepairResult
         }
       n_acc = 0;
     }
-    size_t acc_mono = 0, acc_refit = 0, ed_mono = 0, ed_refit = 0;
+    size_t ed_mono = 0, ed_refit = 0;
     for (size_t c = 0; c < ncol; ++c) {
       ed_mono += (edited[c] & 1) != 0;
       ed_refit += (edited[c] & 2) != 0;
-      acc_mono += (accepted[c] & 1) != 0;
-      acc_refit += (accepted[c] & 2) != 0;
     }
     if (n_acc == 0) {
       // This round's candidates are what the guard turns down for good.
@@ -2390,9 +2389,12 @@ void first_law_stage(RawTable &table, const RepairOptions &options, RepairResult
       converged = true;
       break;
     }
-    sum.columns_monotone += acc_mono;
-    sum.columns_refit += acc_refit;
+    for (size_t c = 0; c < ncol; ++c) ever[c] |= accepted[c];
     X = std::move(Y);
+  }
+  for (size_t c = 0; c < ncol; ++c) {
+    sum.columns_monotone += (ever[c] & 1) != 0;
+    sum.columns_refit += (ever[c] & 2) != 0;
   }
   sum.guard_converged = converged;
   // Skips by the stages' own rules, as counted on the state returned (the
@@ -2456,6 +2458,10 @@ RepairResult repair_table(RawTable &table, const RepairOptions &options) {
   }
   if (options.trim_t_hi_rows < 0) {
     throw std::invalid_argument("repair_table: trim_t_hi_rows must be >= 0");
+  }
+  if ((options.first_law_refit || options.free_energy_monotone) &&
+      !(std::isfinite(options.m_B_g) && options.m_B_g > 0.0)) {
+    throw std::invalid_argument("repair_table: the free-energy stages need a finite m_B_g > 0");
   }
 
   RepairResult result;

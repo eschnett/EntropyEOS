@@ -428,6 +428,46 @@ TEST_CASE("random invalid states") {
   CHECK(!has(seen, flag_pol_atmosphere));
 }
 
+TEST_CASE("options and inputs beyond the documented range (2.0.0 review B2, B3, D4)") {
+  const Fixture F;
+  // rho_max above the box and w_cap above the solver's w_max are clamped:
+  // con2prim never searches there, so a state projected there would not solve
+  // again.
+  ProjectionOptions wide = F.proj;
+  wide.rho_max = 10 * std::pow(10.0, F.v.x_hi);
+  wide.w_cap = 14;
+  CHECK(detail::proj_rho_max(F.v, wide) == std::pow(10.0, F.v.x_hi));
+  CHECK(detail::proj_w_cap(wide) == F.opts.w_max);
+  std::mt19937 rng(29);
+  std::uniform_real_distribution<double> U(0, 1);
+  int nbad = 0, nneg = 0, ninf = 0;
+  const double inf = std::numeric_limits<double>::infinity();
+  const int n = static_cast<int>(eeos_n(1000, 150));
+  for (int i = 0; i < n; ++i) {
+    const Con2PrimIn c = F.valid_state(rng, 8.0);
+    const int k = 1 + static_cast<int>(6 * U(rng));
+    auto r = [&]() { return std::pow(10.0, -4 + 8 * U(rng)); };
+    const double fD = (k == 3 || k == 5 || k == 6) ? r() : 1.0;
+    const double ft = (k == 1 || k == 5 || k == 6) ? r() : 1.0;
+    const double fS = (k == 2 || k == 6) ? r() : 1.0;
+    const Con2PrimIn cin{fD * c.D, ft * c.tau, fD * c.D_Y, fS * c.S_par, fS * c.S_perp, c.B2};
+    const Con2PrimSafeOut out = con2prim_safe(F.v, cin, F.opts, wide);
+    nbad += !policy_violations(F.v, wide, F.opts, cin, out).empty();
+    // A negative S_perp is read as its magnitude: the same primitives and flags.
+    Con2PrimIn neg = cin;
+    neg.S_perp = -cin.S_perp;
+    const Con2PrimSafeOut on = con2prim_safe(F.v, neg, F.opts, F.proj);
+    const Con2PrimSafeOut op = con2prim_safe(F.v, cin, F.opts, F.proj);
+    nneg += !(same_bits(on.base.rho, op.base.rho) && same_bits(on.base.s, op.base.s) &&
+              same_bits(on.base.w, op.base.w) && on.policy_flags == op.policy_flags);
+    // Non-finite guesses count as missing: the cold path, bit for bit.
+    ninf += !same_safe(con2prim_safe(F.v, cin, F.opts, F.proj, inf, -inf, inf), op);
+  }
+  CHECK(nbad == 0);
+  CHECK(nneg == 0);
+  CHECK(ninf == 0);
+}
+
 TEST_CASE("non-finite input") {
   const Fixture F;
   const PrimState fx = detail::fixed_state(F.v, F.proj);
@@ -714,7 +754,10 @@ TEST_CASE("inside_window") {
     const double width = sr.s_max - sr.s_min;
     const double s = U(rng) < 0.5 ? sr.s_min - 1 + (width + 2) * U(rng)
                                   : (U(rng) < 0.5 ? sr.s_min : sr.s_max) + (4 * U(rng) - 2) * kFaceSlack * width;
-    CHECK(inside_window(v, rho, s, ye) == (check_prim_state(v, PrimState{rho, s, ye, 0.0}, open) == 0u));
+    // inside_window() does not test rho; the open range's rho_max is clamped to
+    // the box top (proj_rho_max()), so the density flags are masked out here.
+    CHECK(inside_window(v, rho, s, ye) ==
+          ((check_prim_state(v, PrimState{rho, s, ye, 0.0}, open) & ~flag_pol_rho_clamped) == 0u));
   }
   CHECK(inside_window(v, rm, sm, 0.35));
   CHECK(inside_window(v, rm, srm.s_min - slack / 2, 0.35));
@@ -809,7 +852,7 @@ TEST_CASE("real tables: valid states untouched, random invalid states projected 
   for (const T &t : tables) {
     std::ifstream f(t.file);
     if (!f.good() || eeos_skip_big_table(t.file)) {
-      MESSAGE("skipping " << t.file);
+      MESSAGE("skipping " << std::string(t.file));
       continue;
     }
     BuildOptions bo;

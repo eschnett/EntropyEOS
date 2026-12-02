@@ -309,7 +309,7 @@ struct RepairOptions {
   // (a quadratic) and >= seam_halfwidth (the fits must cover the window).
   int seam_fit_cells = 8;
 
-  // --- 2.0.0 free-energy consistency stages (HANDOFF WP5; opt-in) --------
+  // --- 2.0.0 free-energy consistency stages (HANDOFF WP5) -----------------
   //
   // Both run last, after the causal cap, and act per (rho, Ye) column on the
   // free energy Phi_j = eps_j - m_j s_j, m_j = T_j MeV/m_B (check_table()'s

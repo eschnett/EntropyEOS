@@ -32,7 +32,12 @@
 //            [--write-synthetic PATH] [--csv PREFIX] [--worst N]
 //            [--no-repair] [--m-B GRAMS] [--trim-t-hi N]
 //            [--states N] [--wmax X] [--sigma-max X] [--rt-tol X]
-//            [--rho-min X] [--w-cap X]
+//            [--rho-min X] [--w-cap X] [--representation R]
+//   eos_test --level accuracy (FILE.h5 | --synthetic | --synthetic-seeded |
+//                               --synthetic-dirty)
+//            [--no-repair] [--m-B GRAMS] [--trim-t-hi N] [--points N]
+//
+// (--level adapter takes --representation R too.)
 //
 // Exit codes ("table"): 2 = fatal structural problem; 1 = "entropy_negative",
 // "entropy_nonmonotone_T", "logenergy_nonmonotone_T", or any
@@ -56,6 +61,9 @@
 // section found a false positive / a non-verbatim no-touch path / an invalid
 // output / a failing broken-state battery case); 0 = otherwise clean; 64 =
 // usage error.
+//
+// Exit codes ("accuracy"): diagnostic only; 2 = a build failed, 0 = otherwise;
+// 64 = usage error.
 
 #include "entropy_eos/entropy_eos.hpp"
 #include "entropy_eos/core/state_policy.hpp"
@@ -113,8 +121,9 @@ void print_usage(std::ostream &os) {
         "                       LS220/SRO/DD2/SFHo tables\n"
         "\n"
         "options:\n"
-        "  --level LEVEL        check level: \"table\" (default), \"adapter\", or\n"
-        "                       \"con2prim\"\n"
+        "  --level LEVEL        check level: \"table\" (default), \"adapter\",\n"
+        "                       \"con2prim\", or \"accuracy\" (2.0.0: the\n"
+        "                       half-resolution protocol of both views)\n"
         "  --write-synthetic PATH  write the generated synthetic table to PATH (only\n"
         "                          valid together with --synthetic,\n"
         "                          --synthetic-seeded, or --synthetic-dirty)\n"
@@ -135,17 +144,18 @@ void print_usage(std::ostream &os) {
         "  --tol X              CheckOptions::tol_consistency override (--level table\n"
         "                       only)\n"
         "  --m-B GRAMS          the table's baryon-mass convention: CheckOptions::m_B_g\n"
-        "                       (--level table) or BuildOptions::m_B_table_g (--level\n"
-        "                       adapter/con2prim). Default is the amu; SRO tables\n"
+        "                       (--level table) or BuildOptions::m_B_table_g and the\n"
+        "                       in-memory repair's RepairOptions::m_B_g (--level\n"
+        "                       adapter/con2prim/accuracy). Default is the amu; SRO tables\n"
         "                       empirically use the neutron mass 1.67492749804e-24 g\n"
         "                       (see CODE.md)\n"
-        "  --trim-t-hi N        --level adapter/con2prim only: how many of the\n"
+        "  --trim-t-hi N        --level adapter/con2prim/accuracy only: how many of the\n"
         "                       hottest T rows to drop -- by the in-memory repair\n"
         "                       (RepairOptions::trim_t_hi_rows, default 1), or,\n"
         "                       with --no-repair, by the build\n"
         "                       (BuildOptions::trim_t_hi_rows, default 0); 0 =\n"
         "                       the full table, as before 1.2.0\n"
-        "  --no-repair          --level adapter/con2prim only: skip the default\n"
+        "  --no-repair          --level adapter/con2prim/accuracy only: skip the default\n"
         "                       in-memory repair_table() pass and build directly\n"
         "                       from the loaded table\n"
         "  --node-stride N      --level adapter only: AdapterCheckOptions::node_stride\n"
@@ -227,12 +237,18 @@ void print_usage(std::ostream &os) {
         "  2   build_entropy_eos() failed (see stderr), or report.status is fatal\n"
         "      (a non-finite recovered primitive/EOSPoint turned up somewhere in\n"
         "      the audit)\n"
+        "  64  usage error\n"
+        "\n"
+        "exit codes (--level accuracy, diagnostic only):\n"
+        "  0   the protocol ran (its numbers are in the printed report)\n"
+        "  2   a build failed (see stderr)\n"
         "  64  usage error\n";
 }
 
 struct ParsedArgs {
   std::string level = "table";
   std::string representation = "two-field";
+  bool have_representation = false;
   bool have_points = false;
   long long points = 0;
   bool synthetic = false;
@@ -298,6 +314,7 @@ bool parse_args(const std::vector<std::string> &args, ParsedArgs &out) {
         return false;
       }
       out.representation = args[++i];
+      out.have_representation = true;
       if (out.representation != "two-field" && out.representation != "free-energy") {
         std::cerr << "eos_test: --representation must be two-field or free-energy\n\n";
         print_usage(std::cerr);
@@ -580,13 +597,26 @@ bool parse_args(const std::vector<std::string> &args, ParsedArgs &out) {
   }
 
   if (out.have_trim_t_hi && out.level != "adapter" && out.level != "con2prim" && out.level != "accuracy") {
-    std::cerr << "eos_test: --trim-t-hi is only valid with --level adapter or --level con2prim\n\n";
+    std::cerr << "eos_test: --trim-t-hi is only valid with --level adapter, con2prim or accuracy\n\n";
     print_usage(std::cerr);
     return false;
   }
 
   if (out.no_repair && out.level != "adapter" && out.level != "con2prim" && out.level != "accuracy") {
-    std::cerr << "eos_test: --no-repair is only valid with --level adapter or --level con2prim\n\n";
+    std::cerr << "eos_test: --no-repair is only valid with --level adapter, con2prim or accuracy\n\n";
+    print_usage(std::cerr);
+    return false;
+  }
+
+  // --level accuracy always builds both views, so --representation selects nothing there.
+  if (out.have_representation && out.level != "adapter" && out.level != "con2prim") {
+    std::cerr << "eos_test: --representation is only valid with --level adapter or --level con2prim\n\n";
+    print_usage(std::cerr);
+    return false;
+  }
+
+  if (out.have_points && out.level != "accuracy") {
+    std::cerr << "eos_test: --points is only valid with --level accuracy\n\n";
     print_usage(std::cerr);
     return false;
   }

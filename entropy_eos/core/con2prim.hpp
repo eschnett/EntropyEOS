@@ -161,6 +161,8 @@
 
 namespace eeos {
 
+// S_par is signed (the momentum along B); S_perp is the magnitude of the
+// momentum across B, and a negative value is read as |S_perp| throughout.
 struct Con2PrimIn {
   real D, tau, D_Y, S_par, S_perp, B2;
 };
@@ -727,7 +729,9 @@ EEOS_HOST_DEVICE inline ColdSeed c2p_cold_seed(const EOS &eos, real D, real tau,
                                                real S_perp, real B2, real w_lo, real w_max, int n_pass,
                                                int n_s_iter) {
   const real E = tau + D;
-  const real S_perp_pos = S_perp > real(0) ? S_perp : real(0);
+  // S_perp is a magnitude; a negative input is read as |S_perp|, as the
+  // residuals (which use S_perp^2) read it (2.0.0 review B3).
+  const real S_perp_pos = std::fabs(S_perp);
   const real V_max = std::tanh(w_max);
 
   const int npass = n_pass < 1 ? 1 : (n_pass > 8 ? 8 : n_pass);
@@ -878,12 +882,13 @@ EEOS_HOST_DEVICE inline Con2PrimOut con2prim_start(const EOS &eos, const Con2Pri
   const real ye = in.D_Y / in.D;
 
   // The cold seed is computed only when a guess is missing, so a fully warm
-  // call never pays for it.
-  const bool cold_s = aeval_is_nan(s_guess);
-  const bool cold_w = aeval_is_nan(w_guess);
+  // call never pays for it. A non-finite guess counts as missing (2.0.0 review
+  // D4: an infinite one used to go straight to the fallback).
+  const bool cold_s = !c2p_is_finite(s_guess);
+  const bool cold_w = !c2p_is_finite(w_guess);
   real s = s_guess;
   real w = cold_w ? real(0) : aeval_clamp(w_guess, real(0), opts.w_max);
-  real u_start = u_guess;
+  real u_start = c2p_is_finite(u_guess) ? u_guess : nan_real();
 
   if (cold_s || cold_w) {
     const real w_lo = c2p_w_floor(eos, in.D, opts.w_max);
@@ -892,7 +897,7 @@ EEOS_HOST_DEVICE inline Con2PrimOut con2prim_start(const EOS &eos, const Con2Pri
     if (cold_s) s = seed.s;
     w = aeval_clamp(cold_w ? seed.w : w, w_lo, opts.w_max);
     // The seed's converged temperature is the best available warm start.
-    if (aeval_is_nan(u_start)) u_start = seed.u;
+    if (!c2p_is_finite(u_start)) u_start = seed.u;
   } else if (!c2p_above_floor(eos, in.D, w)) {
     // Nor the floor's acosh, if the guess is already inside the box.
     const real wf = c2p_w_floor(eos, in.D, opts.w_max);

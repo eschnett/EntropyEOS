@@ -1471,7 +1471,8 @@ axis, one axis over.
   free-energy consistency (M5f). MAJOR because flag bits, struct layouts and function
   signatures change and the policy's semantics change (the list is under M5c). Results
   move beyond round-off: cold solves start elsewhere and fall back far less often, and
-  con2prim no longer evaluates the EOS above the density box. What can be pinned:
+  con2prim no longer evaluates the EOS above the density box (for D ≤ ρ_max·cosh w_max).
+  What can be pinned:
   `BuildOptions::build_seed = false` and `use_pencil = false` restore the 1.x T-solve
   path (up to the final Newton step and the lazy bracket ends), and
   `Con2PrimOptions::seed_passes = 3` the 1.x pass count; the confined search and the
@@ -1736,7 +1737,8 @@ axis, one axis over.
     `s_width_bound()` (half the least width of the extended entropy window) lets
     con2prim's Newton skip sampling the window for short steps. con2prim keeps every
     iterate at w ≥ `w_floor` = acosh(D/ρ_max), so it **never evaluates the EOS above
-    the density box**, whose extension is acausal and supplied extra roots; it runs in
+    the density box** (for D ≤ ρ_max·cosh w_max, about 8·10⁴ ρ_max; `con2prim_safe`
+    handles larger D before solving), whose extension is acausal and supplied extra roots; it runs in
     two stages, `con2prim_start()` (cold seed and Newton) and `con2prim_finish()` (the
     fallback), so that a GPU caller can compact the rare states that need the second
     (EntropyEOS.jl measured 1.8–2.7× on an H200); `con2prim()` is the two in sequence,
@@ -1846,11 +1848,13 @@ axis, one axis over.
     a copy) would leave it alone and no audited (4,4,4) total grows; rounds repeat until
     one accepts nothing, so the repair stays a one-run fixed point. The default refit
     form edits only the entropy (`first_law_entropy_only`; the concave form is
-    `--first-law-concave`), because it never makes the 1.x stages re-edit and survives
-    the guard where the concave form does not (DD2: 99 columns against 45). Measured
+    `--first-law-concave`), because it leaves `logenergy` alone and survives the guard
+    where the concave form does not (DD2: 99 columns against 45). It still moves the
+    causal audit, which follows adiabats, so the guard does real work on it too (LS220:
+    5,657 columns rejected, one stage re-run). Measured
     with `tools/repair_tables.sh --test` on all five tables (`first_law_bracket` before
-    → after; columns refit): LS220 299,796 → 260,951 (−13 %; 2,025), SRO 209,059 →
-    195,486 (−6.5 %; 2,758), DD2 494,978 → 494,694 (−0.06 %; 99), SFHo 464,141 →
+    → after; columns refit): LS220 299,796 → 260,951 (−13 %; 2,025), SRO 209,058 →
+    195,485 (−6.5 %; 2,758), DD2 494,978 → 494,694 (−0.06 %; 99), SFHo 464,141 →
     439,112 (−5.4 %; 706), APRLDP 182,894 → 182,339 (−0.3 %; 240); every table a fixed
     point; every (4,4,4) and causal count equal to 1.3.0 or better (SRO entropy 3,844 →
     3,726, c_s² ≥ 1 5,118 → 5,109); `roundtrip_T`, con2prim failures and the accuracy
@@ -1889,6 +1893,49 @@ axis, one axis over.
     fire); new tests for C² across u_hi, the gate's weights, and `aeval_u_high_effective()`
     reproducing M3g's cap exactly on a radiation seam. `tests/test_free_energy.cpp`'s
     seam check is now absolute. EntropyEOS.jl 2.6.0 has the same defect.
+  - **M5h — fixes from the independent review of 2.0.0:** ✅. A separate session reviewed
+    `main..150895d` (three reviewers, each finding checked by rerunning it). Fixed:
+    - *Free-energy view, x-bands* (`core/free_energy_eval.hpp`): c_s², U_ρρ and U_ρs
+      jumped at every interior u knot inside the x-low and x-high bands, because the
+      derived seam sample's σ_uu and ε_uu carry Φ_uuu (piecewise constant in u) and the
+      x-tail breaks the cancellation that removes it at the seam. The x-bands now take a
+      continuous Φ_uuu (`detail::fe_fuuu_continuous()`, `eos-free-energy.md` §4.1).
+      Worst c_s² jump across the knots: synthetic 5.5e-2 → 6e-10 (two-field 4e-10); DD2
+      repaired x-low 3.96 → ≤ 8e-6, x-high 0.996 → 3e-8. The bands' FD derivative error
+      on the synthetic table 0.068 → 0.043 (two-field 0.046).
+    - *Projection limits* (`core/state_policy.hpp`): `ProjectionOptions::rho_max` is
+      clamped to the box top and `w_cap` to the default `Con2PrimOptions::w_max`, since
+      con2prim searches neither beyond. Re-solve failures on 2,000 random invalid states:
+      `rho_max` = 10× the box top 280 → 0, `w_cap` = 14 928 → 0.
+    - *Negative S_perp* is read as |S_perp| everywhere, as the residuals already did
+      (36 non-converged states → 0); *non-finite guesses* count as missing (an infinite
+      `s_guess` sent every state to the fallback).
+    - *Edge roots* (`con2prim_safe`): only a converged edge root is accepted, as in
+      `check_con_state()`.
+    - *Repair summary*: `columns_refit`/`columns_monotone` count each column once across
+      guard rounds; a bad column the entropy-only rule leaves alone counts as skipped;
+      `repair_table()` rejects a non-positive or NaN `m_B_g` when a free-energy stage
+      is on. Table data are unchanged, and so are the five tables' column counts.
+    - *Regenerated tables:* rebuilt with these sources, the five repaired tables are
+      fixed points with the same counts; against the copies measured for M5f they
+      differ by rounding only (`logenergy` ≤ 1 ulp, entropy ≤ 1e-14 relative except at
+      cold-edge values near 0, at most 5e-9 absolute). The cause is FMA contraction,
+      not a source change in the repair: with `-ffp-contract=off` the code before and
+      after the `bspline_cell` fix gives bit-identical tables, and today's default
+      build reproduces the new ones exactly; the M5f copies came from an earlier
+      build. SRO's `first_law_bracket` moves by one interval (209,059 → 209,058).
+    - *Tools and docs*: `tests/integration.sh` repairs SRO at m_n (it used the amu);
+      `eos_repair`'s synopsis, help, log and `--check-only` message cover the 2.0.0
+      options (`--first-law-concave` with `--no-first-law-refit` is a usage error);
+      `eos_test` rejects `--representation`/`--points` at levels where they do nothing
+      and documents `--level accuracy`; README's status, `eos-device-interface.md`'s
+      header and several stale comments; the claim that con2prim never evaluates above
+      the box holds for D ≤ ρ_max·cosh w_max.
+    Recorded, not changed: the cap gate keeps the full cap where c_inf is NaN (a jump
+    only where 1 + k0 crosses 0 with j0 < 0, never on a table seam;
+    `aeval_cap_weight()`); the fallback's `outer_converged` path does not re-test f2
+    (pre-existing since 1.x); `composition()` has no path for `FreeEnergyEOSView`; the
+    guard compares table-wide totals, not per-column counts.
 
 ## Open decisions
 

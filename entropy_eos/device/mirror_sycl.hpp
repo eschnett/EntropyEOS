@@ -1,8 +1,9 @@
 // entropy_eos/device/mirror_sycl.hpp
 //
-// M4 SYCL (Intel oneAPI) RAII mirror (eos-device-interface.md S4b): owns
-// device copies of a built EntropyEOS's two coefficient arrays and hands out
-// an EntropyEOSView bound to them. Opt-in: never included by entropy_eos.hpp
+// M4 SYCL (Intel oneAPI) RAII mirrors (eos-device-interface.md S4b, S4c): own
+// device copies of a built object's arrays and hand out a view bound to them,
+// one class per device-side object -- EntropyEOS (its two coefficient arrays
+// and the seed's two), FreeEnergyEOS and CompositionTable. Opt-in: never included by entropy_eos.hpp
 // and never compiled into the library -- include it only from translation
 // units compiled as SYCL (icpx -fsycl). Host-side code by the layout rules
 // (CODE.md "Layout"): may allocate and throw.

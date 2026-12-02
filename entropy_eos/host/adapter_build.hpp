@@ -60,8 +60,9 @@ struct BuildOptions {
   // M3g causal extension tails (eos-causal-tail.md; core/adapter_eval.hpp's
   // "CAUSAL TAILS"): the causality bound the u-HIGH tail's asymptotic
   // slopes are held to, c_s^2(tail) = b/alpha - 1 <= cs2_ext_cap, enforced
-  // by lowering L's effective tail slope where needed. Default 0.99, the
-  // same value as the M3f data-side RepairOptions::cs2_cap. The
+  // by lowering L's effective tail slope where needed. Default 0.99 (the
+  // M3f data-side RepairOptions::cs2_cap was 0.99 too until 1.3.0 lowered it
+  // to 0.95). The
   // monotonicity floor ext_slope_floor_L wins lexicographically if the two
   // ever conflict (reported by check_adapter()'s extension-band map).
   double cs2_ext_cap = 0.99;

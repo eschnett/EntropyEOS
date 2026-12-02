@@ -335,10 +335,11 @@ echo "=== Part B: real tables (skipped gracefully if absent) ==="
 run_real_table() {
   local path="$1"
   local name="$2"
-  # Optional extra eos_test args (e.g. "--m-B 1.67492749804e-24" for SRO's
-  # measured neutron-mass baryon convention, CODE.md "M2 empirical
-  # findings") -- applied to BOTH the adapter and con2prim runs below,
-  # unquoted so it word-splits into separate argv entries.
+  # Optional extra args (e.g. "--m-B 1.67492749804e-24" for SRO's measured
+  # neutron-mass baryon convention, CODE.md "M2 empirical findings") --
+  # applied to every eos_test and eos_repair run below (since 2.0.0 the
+  # default first-law refit makes the repair depend on m_B too), unquoted so
+  # it word-splits into separate argv entries.
   local extra_args="${3:-}"
 
   if [ ! -f "$path" ]; then
@@ -349,7 +350,7 @@ run_real_table() {
   local raw_report="$T/${name}.report.txt"
   local test_exit=0
   set +e
-  "$TEST" "$path" >"$raw_report"
+  "$TEST" "$path" $extra_args >"$raw_report"
   test_exit=$?
   set -e
   case "$test_exit" in
@@ -370,7 +371,7 @@ run_real_table() {
   local repair_out="$T/${name}_repair.out"
   local repair_exit=0
   set +e
-  "$REPAIR" "$path" "$rep" >"$repair_out"
+  "$REPAIR" "$path" "$rep" $extra_args >"$repair_out"
   repair_exit=$?
   set -e
   case "$repair_exit" in
@@ -403,7 +404,7 @@ run_real_table() {
   local recheck_out="$T/${name}_recheck.out"
   local recheck_exit=0
   set +e
-  "$REPAIR" "$rep" "$rerep" >"$recheck_out"
+  "$REPAIR" "$rep" "$rerep" $extra_args >"$recheck_out"
   recheck_exit=$?
   set -e
   if [ "$recheck_exit" -eq 0 ] && grep -q "no new provenance group" "$recheck_out"; then
@@ -435,7 +436,7 @@ run_real_table() {
   local rep_report="$T/${name}_rep.report.txt"
   local rep_test_exit=0
   set +e
-  "$TEST" "$rep" --csv "$T/${name}_rep" >"$rep_report"
+  "$TEST" "$rep" --csv "$T/${name}_rep" $extra_args >"$rep_report"
   rep_test_exit=$?
   set -e
   case "$rep_test_exit" in
@@ -675,7 +676,7 @@ run_real_table "tables/LS220_234r_136t_50y_analmu_20091212_SVNr26.h5" "LS220"
 # SRO's measured baryon-mass convention is the neutron mass, not the default
 # amu (CODE.md "M2 empirical findings": rebuilding with m_neutron_g collapses
 # the delta_T fidelity quantiles from a flat ~8.7e-3 to ~1.6e-5) -- passed to
-# BOTH the adapter and con2prim runs inside run_real_table() via extra_args.
+# every eos_test and eos_repair run inside run_real_table() via extra_args.
 run_real_table "tables/LS220_3335_rho391_temp163_ye66.h5" "SRO" "--m-B 1.67492749804e-24"
 # DD2 and SFHo (Hempel-Schaffner-Bielich NSE tabulations of Typel et al.'s DD2
 # and Steiner-Hempel-Fischer's SFHo; see tables/README.md). Their baryon-mass

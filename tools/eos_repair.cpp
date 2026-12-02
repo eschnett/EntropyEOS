@@ -17,11 +17,10 @@
 //   eos_repair IN.h5 OUT.h5 [--min-slope-s X] [--min-slope-loge X]
 //              [--no-seam-blend] [--no-spline-safe] [--no-spline-safe-3d]
 //              [--no-causal-cap] [--cs2-cap X] [--causal-mono-slack X]
-//              [--trim-t-hi N] [--log FILE]
-//   eos_repair --check-only IN.h5 [--min-slope-s X] [--min-slope-loge X]
-//              [--no-seam-blend] [--no-spline-safe] [--no-spline-safe-3d]
-//              [--no-causal-cap] [--cs2-cap X] [--causal-mono-slack X]
-//              [--trim-t-hi N]
+//              [--trim-t-hi N] [--free-energy-monotone]
+//              [--no-first-law-refit | --first-law-concave] [--m-B GRAMS]
+//              [--log FILE]
+//   eos_repair --check-only IN.h5 [the same options, without --log]
 //   eos_repair --version
 //
 // Exit codes: 0 = already clean (which includes re-repairing an
@@ -60,11 +59,10 @@ void print_usage(std::ostream &os) {
         "  eos_repair IN.h5 OUT.h5 [--min-slope-s X] [--min-slope-loge X]\n"
         "             [--no-seam-blend] [--no-spline-safe] [--no-spline-safe-3d]\n"
         "             [--no-causal-cap] [--cs2-cap X] [--causal-mono-slack X]\n"
-        "             [--trim-t-hi N] [--log FILE]\n"
-        "  eos_repair --check-only IN.h5 [--min-slope-s X] [--min-slope-loge X]\n"
-        "             [--no-seam-blend] [--no-spline-safe] [--no-spline-safe-3d]\n"
-        "             [--no-causal-cap] [--cs2-cap X] [--causal-mono-slack X]\n"
-        "             [--trim-t-hi N]\n"
+        "             [--trim-t-hi N] [--free-energy-monotone]\n"
+        "             [--no-first-law-refit | --first-law-concave] [--m-B GRAMS]\n"
+        "             [--log FILE]\n"
+        "  eos_repair --check-only IN.h5 [the same options, without --log]\n"
         "  eos_repair --version\n"
         "\n"
         "First -- unless --no-seam-blend -- the seam-blend stage (1.2.0, CODE.md\n"
@@ -154,11 +152,12 @@ void print_usage(std::ostream &os) {
         "                      edits the other stages would leave alone and that\n"
         "                      grow no (4,4,4) or c_s^2 audit count\n"
         "                      (RepairOptions::first_law_refit = false pins the 1.x\n"
-        "                      repair). --first-law-refit is accepted and changes\n"
-        "                      nothing.\n"
+        "                      repair). --first-law-refit turns it back on; the\n"
+        "                      later of the two wins.\n"
         "  --first-law-concave the refit's other form: a concave non-increasing Phi,\n"
         "                      editing entropy and logenergy\n"
-        "                      (RepairOptions::first_law_entropy_only = false)\n"
+        "                      (RepairOptions::first_law_entropy_only = false);\n"
+        "                      a usage error together with --no-first-law-refit\n"
         "  --m-B GRAMS         the table's baryon mass, used by the first-law refit\n"
         "                      and --free-energy-monotone (default the amu; SRO and\n"
         "                      APR tables use 1.67492749804e-24)\n"
@@ -377,6 +376,13 @@ bool parse_args(const std::vector<std::string> &args, ParsedArgs &out) {
     }
   }
 
+  if (out.first_law_concave && !out.first_law_refit) {
+    std::cerr << "eos_repair: --first-law-concave selects the refit's form and is not valid together with "
+                 "--no-first-law-refit\n\n";
+    print_usage(std::cerr);
+    return false;
+  }
+
   if (out.check_only) {
     if (out.have_log) {
       std::cerr << "eos_repair: --log is not valid together with --check-only\n\n";
@@ -441,6 +447,10 @@ void write_log(const std::string &log_path, const std::string &in_path, const st
   log << "anchor_pad:          " << options.anchor_pad << "\n";
   log << "causal_mono_slack:   " << options.causal_mono_slack << "\n";
   log << "trim_t_hi_rows:      " << options.trim_t_hi_rows << "\n";
+  log << "free_energy_monotone: " << (options.free_energy_monotone ? "on" : "off") << "\n";
+  log << "first_law_refit:     " << (options.first_law_refit ? "on" : "off") << "\n";
+  log << "first_law_form:      " << (options.first_law_entropy_only ? "entropy-only" : "concave") << "\n";
+  log << "m_B_g:               " << std::setprecision(12) << options.m_B_g << std::setprecision(6) << "\n";
   log << "timestamp:           " << std::put_time(&now_tm, "%Y-%m-%dT%H:%M:%SZ") << "\n";
   log << "\n";
 
@@ -573,7 +583,7 @@ int main(int argc, char **argv) {
 
     if (pa.check_only) {
       std::cout << "eos_repair --check-only: "
-                << (!changed ? std::string("table already satisfies monotonicity (0 changes)")
+                << (!changed ? std::string("no repair stage would change the table (0 changes)")
                              : "would repair " + std::to_string(result.entries.size()) +
                                    " value(s) and drop " + std::to_string(result.t_hi_rows_dropped) +
                                    " T row(s)")

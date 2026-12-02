@@ -163,8 +163,8 @@ struct Con2PrimReport {
   size_t policy_n_interventions = 0; // states with policy_flags != 0 (for ANY reason)
 
   // Per-flag counts, index = bit - 8, i.e. in flag order
-  // {atmosphere, ceiling, s_floored, s_ceiled, w_capped, rho_ceiled,
-  //  ye_clamped, nonfinite, rho_floored} (core/defs.hpp).
+  // {atmosphere, nonfinite, not_converged, rho_floored, rho_ceiled,
+  //  ye_floored, ye_ceiled, s_floored, s_ceiled, w_ceiled} (core/defs.hpp).
   static constexpr size_t n_policy_flags = 10;
   size_t policy_flag_counts[n_policy_flags] = {};
 

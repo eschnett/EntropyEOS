@@ -100,11 +100,9 @@ TEST_CASE("free energy: build and the EOS interface") {
 TEST_CASE("free energy: U derivatives against finite differences, in the box and every band") {
   // In the box U is an exact potential and the derivatives agree to the
   // differences' own accuracy. In the extension bands neither view is one:
-  // the tails freeze the cross derivatives they cannot carry (M2d-2). The
-  // free-energy view's derived tails start from seam samples that include
-  // the cubic's piecewise-constant third derivatives, and are measured less
-  // consistent there than the two-field view's (eos-free-energy.md S3:
-  // 0.07 against 0.001 on this table); bounded, not equal.
+  // the tails freeze the cross derivatives they cannot carry (M2d-2). Measured
+  // 0.043 here against the two-field view's 0.046 (eos-free-energy.md S6.1);
+  // bounded, not equal.
   const FreeEnergyEOSView v = fe().view();
   const EntropyEOSView w = tf().view();
   std::mt19937 rng(7);
@@ -217,6 +215,32 @@ TEST_CASE("free energy: continuous across every seam; sigma increasing in the ba
   CHECK(worst_cs2 < 1e-6);
   CHECK(worst_cs2_two < 1e-6);
   CHECK(nonincreasing == 0);
+}
+
+TEST_CASE("free energy: cs2 continuous across the u knots inside the x-bands") {
+  // 2.0.0 review B1: the x-bands' seam slides along u across the cubic's knots,
+  // where Phi_uuu jumps. Before the fix (fe_fuuu_continuous) cs2 jumped there by
+  // 3.9e-3 / 2.3e-2 / 5.5e-2 at depth 0.1 / 0.5 / 1 of the x-low band on this
+  // table (and by up to 4 on DD2 repaired). Now as small as the two-field view's.
+  const FreeEnergyEOSView v = fe().view();
+  const EntropyEOSView w = tf().view();
+  const double eps = 1e-9;
+  double worst = 0, worst_two = 0;
+  for (const double y : {v.y_lo + 0.3 * (v.y_hi - v.y_lo), v.y_lo + 0.5 * (v.y_hi - v.y_lo)})
+    for (const double depth : {0.1, 0.5, 1.0})
+      for (int side = 0; side < 2; ++side) {
+        const double x = side == 0 ? v.x_lo - depth * (v.x_lo - v.x_ext_lo) : v.x_hi + depth * (v.x_ext_hi - v.x_hi);
+        const double xw = side == 0 ? w.x_lo - depth * (w.x_lo - w.x_ext_lo) : w.x_hi + depth * (w.x_ext_hi - w.x_hi);
+        for (int k = 1; k < v.phi.nu - 1; ++k) {
+          const double uk = v.phi.u0 + k * v.phi.hu;
+          const EOSPoint a = v.eval_at(x, uk - eps, y, 0u, 0), b = v.eval_at(x, uk + eps, y, 0u, 0);
+          worst = std::max(worst, std::fabs(a.cs2 - b.cs2));
+          const EOSPoint c = w.eval_at(xw, uk - eps, y, 0u, 0), d = w.eval_at(xw, uk + eps, y, 0u, 0);
+          worst_two = std::max(worst_two, std::fabs(c.cs2 - d.cs2));
+        }
+      }
+  MESSAGE("worst cs2 jump across u knots in the x-bands: " << worst << " (two-field view: " << worst_two << ")");
+  CHECK(worst < 1e-7);
 }
 
 TEST_CASE("free energy: con2prim, entropy_from_energy and the state policy run on the view") {

@@ -565,8 +565,10 @@ T=tables/LS220_234r_136t_50y_analmu_20091212_SVNr26.h5
 been measured on that is present under `tables/` — LS220, SRO, DD2, SFHo and APR-LDP — and
 records each one's source and baryon mass; `--test` adds the `eos_test` checks.
 
-`eos_test` also runs at `--level table`, `--level adapter` and `--level accuracy`, on
-either representation (`--representation two-field|free-energy`), and against a built-in
+`eos_test` also runs at `--level table` and `--level adapter`, on either representation
+(`--representation two-field|free-energy`, for `adapter` and `con2prim`), at `--level
+accuracy` (the half-resolution protocol, which measures both representations), and
+against a built-in
 synthetic table (`--synthetic`, `--synthetic-dirty`) when no real table is at hand;
 [`tables/README.md`](tables/README.md) says where to download the real ones, which are
 not committed.
@@ -728,9 +730,11 @@ not per-step use), with warm round trips at machine precision and the cold failu
 statistically identical to the CPU's. CUDA is the tested backend; the HIP mirror is a
 CI-enforced mechanical rename of the CUDA one and the SYCL backend adds no device code
 at all (header-inline `core/` needs no annotations under SYCL), but neither has run on
-vendor hardware yet — reports welcome. These measurements predate 2.0.0; the 2.0.0
-device code (the seeded and confined solver, the two stages, the new mirrors) has not
-yet run on a GPU.
+vendor hardware yet — reports welcome. These are the 1.0.0 (M4c) measurements. The
+2.0.0 device code (the seeded and confined solver, both views' mirrors, the composition
+kernel) passes the same gates on an H200, with warm `con2prim` at 882 M solves/s and
+`evaluate` at 1,056 M/s on repaired LS220 and cold `con2prim` 3.5–26× faster than in
+1.0.0 (`eos-device-interface.md` §9).
 
 ## Status and testing
 
@@ -754,9 +758,9 @@ The table layer, the adapter, the solver with its two-level state policy, and th
 device interface (M4: CUDA validated on an H200; HIP and SYCL provided,
 compile-untested until a first user report) are complete and measured. In 2.0.0 the
 free-energy view, the analytic EOSs, the composition and the β-equilibrium slice are
-complete and measured on the host; still open are the opt-in free-energy repair stages
-(being measured), a GPU run of the 2.0.0 device code, and a cross-check of the 2.0.0
-numbers against EntropyEOS.jl. The deferred device follow-ups — fixed-iteration solver
+complete and measured, on the host and (for the device code) on an H200; the repair's
+first-law refit is on by default; and a cross-check against EntropyEOS.jl 2.6.0 agrees to
+rounding (CODE.md, "Cross-check against EntropyEOS.jl"). The deferred device follow-ups — fixed-iteration solver
 variants, NQT logarithms — are listed with their seams in `eos-device-interface.md` §8;
 `float` evaluation is no longer planned. Correctness rests on three
 independent legs: unit tests against a manufactured analytic EOS with known closed-form

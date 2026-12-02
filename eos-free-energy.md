@@ -175,8 +175,24 @@ fields' seam samples from $\Phi$ and reuses that machinery as it is.
 At a point $(x, u, y)$ outside the physical box, the seam point is $(x_s, u_s) =$
 $(x, u)$ clamped to the box. The view takes **one** sample of $\Phi$ there with every
 derivative the derived fields need, including the third derivatives $\Phi_{xxu}$,
-$\Phi_{xuu}$, $\Phi_{uuu}$ and $\Phi_{yu}$ (`bspline_eval3_d3`, one-sided from inside the
-box at a knot; `FreeEnergyEOSView::ext_samples()`).
+$\Phi_{xuu}$, $\Phi_{uuu}$ and $\Phi_{yu}$ (`bspline_eval3_d3`; `FreeEnergyEOSView::ext_samples()`).
+At a corner, and in a u-band where $u_s$ is a box end, the sample is one-sided from inside
+the box.
+
+In an x-band the seam point slides along $u$ inside the box and crosses the cubic's
+$u$ knots, where $\Phi_{uuu}$ (constant on each cell) jumps. In $U_{\rho\rho}$ and
+$U_{\rho s}$ the coefficient of $\Phi_{uuu}$ is
+$-1/\lambda - \hat\epsilon_u A/\sigma_u$, which is zero at the seam but not off it:
+the x-tail extends $\hat\epsilon_u$ and $\sigma_u$ and freezes $\sigma_{uu}$ and
+$L_{uu}$. Left alone, every knot put a jump into $c_s^2$ that grew with depth into the
+band (synthetic: 5.5·10⁻² at the band's far edge; DD2 repaired: 4.0 in x-low, 1.0 in
+x-high; found by the 2.0.0 review). The x-bands therefore take a continuous
+$\Phi_{uuu}$ (`detail::fe_fuuu_continuous()`): linear between knot values that are the
+mean of the two cells' $\Phi_{uuu}$ at an interior knot and the end cell's own value at
+$u_{lo}$ and $u_{hi}$, which is what the corners use. At the seam its coefficient is
+zero, so this changes nothing there; across the knots the jump falls to rounding
+(synthetic 6·10⁻¹⁰, as the two-field view's 4·10⁻¹⁰; DD2 repaired ≤ 8·10⁻⁶ at the
+band's far edge and ≤ 1.5·10⁻⁹ elsewhere, the two-field view 1.5·10⁻⁹).
 
 ### 4.2 The derived samples
 
@@ -233,7 +249,7 @@ tail against $\sigma$'s asymptote, the ratio lock. What does not carry over is t
 quality of the seam sample. In the two-field view it is a sample of a fitted field and
 its derivatives up to second order; here its second derivatives are third derivatives of
 a cubic spline, piecewise constant along the differentiated axis and discontinuous at the
-knots, and the derived $\sigma_u$ at a seam inherits $\Phi_{uu}$'s end-cell error
+knots (the x-bands smooth $\Phi_{uuu}$ along $u$ for that reason, §4.1), and the derived $\sigma_u$ at a seam inherits $\Phi_{uu}$'s end-cell error
 magnified as in §2.1. Where the table violates the first law, $\sigma_\Phi$ is not
 increasing near the seam either. The extension-band audits of §6.4 show what that costs.
 
@@ -263,11 +279,12 @@ All 2026-12-01, on this machine; SRO LS220 with the neutron mass (`--m-B
 
 ### 6.1 Synthetic gas
 
-`tests/test_free_energy.cpp` (8 cases, all pass):
+`tests/test_free_energy.cpp` (9 cases, all pass):
 
 - FD against analytic derivatives of all five $U$ derivatives: worst relative error
-  4.4·10⁻⁷ inside the box; 0.068 in the extension bands, against 0.0013 for the
-  two-field view (§7).
+  4.4·10⁻⁷ inside the box; 0.043 in the extension bands, against 0.046 for the
+  two-field view (§7). Before the x-band fix of §4.1 the free-energy view's band figure
+  was 0.068.
 - $\Phi$ against the two-field view on the full table: pressure and temperature differ
   by 1.7·10⁻³ at p50 and 3.4·10⁻³ at p99. The synthetic gas obeys the first law, so this
   is the two fits' interpolation error, not a different potential.
@@ -389,11 +406,10 @@ controlled conditions. On the GPU (H200, `eos-device-interface.md` §9) it evalu
 ## 7. Limitations
 
 - **Derivative consistency in the bands.** Inside the box the analytic derivatives match
-  finite differences to 4·10⁻⁷; in the extension bands to 0.07, against 0.001 for the
-  two-field view (§6.1), and neither is exact. The likely cause, not yet localized by a
-  measurement, is §4.4: the derived seam samples' second derivatives are third
-  derivatives of the cubic, piecewise constant along the differentiated axis, so a
-  tail's frozen second-derivative track jumps where the seam sample crosses a knot.
+  finite differences to 4·10⁻⁷; in the extension bands to 0.043, against 0.046 for the
+  two-field view (§6.1). Neither view's tails are an exact potential: both freeze the
+  cross derivatives a tail cannot carry (M2d-2). The free-energy view's extra
+  inconsistency, a jump at every $u$ knot inside the x-bands, is removed (§4.1).
 - **Coarse grids.** On the synthetic gas at half resolution the median pressure error
   is 200 times the two-field view's (§6.1). $\Phi$ grows like a power of $T$, and a cubic
   in $u$ represents that poorly at 0.26 dex per cell. The handoff's remedy is the
@@ -548,16 +564,20 @@ win where the two conflict, and the refit runs under a guard (`repair.cpp`,
   so a second repair repeats it exactly: the repair stays a one-run fixed point.
 - The default form keeps the energy and sets each violating interval's entropy step to
   put θ at the nearest point of [0.01, 0.99], summing $s$ down from the column's hottest
-  row (`RepairOptions::first_law_entropy_only`). It never makes the 1.x stages re-edit
-  (it does not touch `logenergy`, so the causal cap has nothing to redo), and it
-  survives the guard where the concave form does not (DD2: 99 columns against 45).
+  row (`RepairOptions::first_law_entropy_only`). It does not touch `logenergy`, and it
+  survives the guard where the concave form does not (DD2: 99 columns against 45). It is
+  not neutral to the 1.x stages, though: the causal audit and the causal cap follow
+  adiabats, so moving the entropy moves the $c_s^2$ counts, and the guard rejects
+  columns and re-runs the stages for this form too (LS220: 5,657 columns rejected, one
+  stage re-run; on the cropped LS220 fixture $c_s^2 \le 0$ or indeterminate goes
+  16,770 → 12,189, with 75 columns rejected and two re-runs).
 
 Measured with `tools/repair_tables.sh --test` (2026-12-01):
 
 | table | `first_law_bracket` before → after | `free_energy_rising` | columns refit (rule-skipped / guard-rejected) | fixed point |
 |---|---|---|---|---|
 | LS220 | 299,796 → 260,951 (−13 %) | 2,433 → 2,432 | 2,025 (2,768 / 5,657) | yes |
-| SRO LS220 | 209,059 → 195,486 (−6.5 %) | 3,782 → 3,228 | 2,758 (3,563 / 286) | yes |
+| SRO LS220 | 209,058 → 195,485 (−6.5 %) | 3,782 → 3,228 | 2,758 (3,563 / 286) | yes |
 | DD2 | 494,978 → 494,694 (−0.06 %) | 3,955 → 3,955 | 99 (4,308 / 7,983) | yes |
 | SFHo | 464,141 → 439,112 (−5.4 %) | 3,191 → 3,187 | 706 (5,083 / 5,881) | yes |
 | APR-LDP | 182,894 → 182,339 (−0.3 %) | 1,155 → 1,155 | 240 (1,727 / 175) | yes |

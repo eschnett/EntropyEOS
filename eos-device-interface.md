@@ -14,8 +14,9 @@ device-side objects, the free-energy view and the composition, get the same
 treatment; and every mirror class is built on one move-only buffer class per
 vendor (§4c). `core/` gained the two-stage con2prim and policy functions
 (`*_start`/`*_finish`, `con2prim-entropy-rapidity.md` §9.2), meant to run as two
-kernels with compaction between them. None of the 2.0.0 device code has run on a
-GPU yet (§9).
+kernels with compaction between them. The 2.0.0 device code has been run on an
+H200 and passes every gate of the harness for both views and the composition (§9);
+the two-stage kernels with compaction have not been measured yet.
 
 **Design in one paragraph.** The product of M4 is not a GPU runtime; it is the
 guarantee that `entropy_eos/core/` compiles under nvcc, hipcc, and icpx `-fsycl`,

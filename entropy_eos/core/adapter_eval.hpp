@@ -592,7 +592,12 @@ EEOS_HOST_DEVICE inline real aeval_lock_weight(real A, real B, real C, real D, r
 // asymptote of the UNCAPPED tail: mu = S((c_inf - (cap - kLockGateWidth)) /
 // kLockGateWidth) -- the full cap wherever that tail would reach the cap,
 // none where it stays kLockGateWidth below it, smooth in between; 1 (the
-// full cap, as before) for a NaN c_inf.
+// full cap, as before) for a NaN c_inf. The NaN case, 1 + k0 <= 0, is a tail
+// whose enthalpy would not stay positive, so it keeps the cap deliberately
+// (unlike aeval_lock_weight(), where NaN means no lock). The price is a jump in
+// mu where 1 + k0 crosses 0 with j0 < 0 (c_inf -> -inf, mu -> 0 just before):
+// that needs E to fall faster than 1/rho at fixed s, which no table's u_hi seam
+// does (radiation seams sit at 1 + k0 = 4/3).
 EEOS_HOST_DEVICE inline real aeval_cap_weight(real c_inf, real cap) {
   if (!(c_inf == c_inf)) return real(1);
   return aeval_smoothstep((c_inf - (cap - kLockGateWidth)) / kLockGateWidth);

@@ -63,6 +63,10 @@ namespace eeos {
 // The valid range con2prim_safe() projects onto. A zero or non-finite field
 // means "not set": rho_min and rho_max then default to the EOS's density box,
 // and w_cap to a Lorentz factor of 100. Densities are kappa-rescaled g/cc.
+// rho_max is clamped to the top of the density box and w_cap to the default
+// Con2PrimOptions::w_max (12), because con2prim never searches beyond either: a
+// state projected past them could not be solved again. A caller who lowers
+// Con2PrimOptions::w_max must keep it at or above w_cap.
 struct ProjectionOptions {
   real rho_min = real(0);
   real rho_max = real(0);
@@ -140,8 +144,8 @@ struct FaceTry {
 // --- Resolving unset options (positive tests, so a NaN falls through) ----
 
 template <class EOS> EEOS_HOST_DEVICE inline real proj_rho_max(const EOS &eos, const ProjectionOptions &proj) {
-  return (c2p_is_finite(proj.rho_max) && proj.rho_max > real(0)) ? proj.rho_max
-                                                                    : std::pow(real(10), eos.logrho_hi());
+  const real top = std::pow(real(10), eos.logrho_hi());
+  return (c2p_is_finite(proj.rho_max) && proj.rho_max > real(0) && proj.rho_max < top) ? proj.rho_max : top;
 }
 
 template <class EOS> EEOS_HOST_DEVICE inline real proj_rho_min(const EOS &eos, const ProjectionOptions &proj) {
@@ -152,7 +156,9 @@ template <class EOS> EEOS_HOST_DEVICE inline real proj_rho_min(const EOS &eos, c
 }
 
 EEOS_HOST_DEVICE inline real proj_w_cap(const ProjectionOptions &proj) {
-  return (c2p_is_finite(proj.w_cap) && proj.w_cap > real(0)) ? proj.w_cap : std::acosh(real(100));
+  const real w = (c2p_is_finite(proj.w_cap) && proj.w_cap > real(0)) ? proj.w_cap : std::acosh(real(100));
+  const real w_max = Con2PrimOptions().w_max;
+  return w < w_max ? w : w_max;
 }
 
 EEOS_HOST_DEVICE inline real pol_atm_trigger(const PolicyOptions &pol) {
@@ -211,7 +217,7 @@ EEOS_HOST_DEVICE inline Con2PrimSafeOut nan_safe_out() {
 
 // The valid range with everything but its floor density taken from the EOS:
 // rho_max at the top of the density box, w_cap at a Lorentz factor of 100
-// (which must stay well below the solver's own w_max = 12).
+// (proj_w_cap() clamps it to the solver's default w_max = 12).
 template <class EOS> EEOS_HOST_DEVICE inline ProjectionOptions default_projection(const EOS &eos, real rho_min) {
   return ProjectionOptions{rho_min, std::pow(real(10), eos.logrho_hi()), std::acosh(real(100))};
 }
@@ -599,8 +605,11 @@ EEOS_HOST_DEVICE inline Con2PrimSafeOut con2prim_safe_finish(const EOS &eos, con
       const Residuals r = edge_root(eos, D, tau, ye, S_par, S_perp, B2, t.upper, real(0),
                                     t.upper ? e.max_lo : e.min_lo, t.upper ? e.max_hi : e.min_hi, opts);
       Ft = FaceState{r.rho, r.s, r.w, r.pt.u_solved, real(0), t.flags};
-      resid = c2p_f1_converged(r, tol) ? r.f2 : n;
-      accept = t.cond == kTryCold ? r.f2 > real(0) : r.f2 < real(0);
+      // Only a converged edge root counts, as in check_con_state() (2.0.0 review B5):
+      // an unconverged one would put a state on the s face with S changed unflagged.
+      const bool conv = c2p_f1_converged(r, tol);
+      resid = conv ? r.f2 : n;
+      accept = conv && (t.cond == kTryCold ? r.f2 > real(0) : r.f2 < real(0));
     } else {
       const FaceState G = face_solve(eos, t.rho, t.w, t.free_w, w_cap, ye, tau, S_par, S_perp, B2, u, opts);
       Ft = FaceState{G.rho, G.s, G.w, G.u, G.phi, G.flags | t.flags};

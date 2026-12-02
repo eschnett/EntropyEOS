@@ -1,5 +1,5 @@
-// tests/test_free_energy_repair.cpp -- the 2.0.0 opt-in free-energy repair
-// stages (RepairOptions::free_energy_monotone / first_law_refit; HANDOFF
+// tests/test_free_energy_repair.cpp -- the 2.0.0 free-energy repair stages
+// (RepairOptions::free_energy_monotone, opt-in / first_law_refit, default; HANDOFF
 // WP5) and the section 7 accuracy protocol (host/accuracy_audit.hpp), on the
 // dirty synthetic preset, whose planted defects break both first-law
 // diagnostics (tests/test_check.cpp).
@@ -8,6 +8,8 @@
 #include "doctest.h"
 
 #include <cmath>
+#include <limits>
+#include <stdexcept>
 #include <string>
 
 #include "entropy_eos/host/accuracy_audit.hpp"
@@ -212,6 +214,10 @@ void check_default_pipeline(bool spline_safe_3d) {
     CHECK(f.columns_refit > 0);
     CHECK(f.bracket_after < f.bracket_before);
     CHECK(count_of(a, "first_law_bracket") < count_of(b, "first_law_bracket"));
+  } else {
+    // Here the guard has work to do: it turns refit columns down (2.0.0
+    // review T5), and the summary says so.
+    CHECK(f.columns_refit_rejected > 0);
   }
 }
 
@@ -224,6 +230,21 @@ TEST_CASE("default pipeline with the refit (all defaults): no audited count wors
   // preset (its entropy wiggle; tests/test_repair.cpp), and the guard may
   // keep no refit at all here.
   check_default_pipeline(true);
+}
+
+TEST_CASE("the free-energy stages need a valid baryon mass") {
+  // 2.0.0 review R4: with m_B_g <= 0 or NaN every theta is NaN and the refit
+  // would silently do nothing.
+  RawTable t = make_synthetic_table(dirty_synthetic_options());
+  for (const double m : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN()}) {
+    RepairOptions o;
+    o.m_B_g = m;
+    RawTable c = t;
+    CHECK_THROWS_AS(repair_table(c, o), std::invalid_argument);
+    o.first_law_refit = false; // nothing then uses m_B_g
+    RawTable d = t;
+    CHECK_NOTHROW(repair_table(d, o));
+  }
 }
 
 TEST_CASE("the accuracy protocol") {

@@ -120,6 +120,9 @@ so given a scalar $z$ the velocity is fully determined,
 $$v^i = \frac{S^i + (S_jB^j)\,B^i/z}{z + B^2},
 \qquad (B^iv_i)^2 = B^2 v_\parallel^2 .$$
 
+$S_\parallel$ is signed; $S_\perp \ge 0$ is a magnitude, and the code reads a negative
+input as $|S_\perp|$ throughout (the residuals use $S_\perp^2$).
+
 ## 6. Reduction to two unknowns
 
 $Y_e = D_Y/D$ (exact); $\rho = D/\cosh w$ (eliminates $\rho$); $B^i$ pass through. The
@@ -202,8 +205,11 @@ unique, wherever $c_s^2v^2 < 1$. Above the box the inner solve found extra roots
 fallback failed on states whose solution inside the box was unique. Since 2.0.0 (ported
 from EntropyEOS.jl 2.2) every iterate keeps $w \ge w_{\rm floor} =
 \operatorname{acosh}(D/\rho_{\max})$ — the cold seed's passes, the Newton, the inner
-solve and the bracket scan alike — so the EOS is never evaluated above the box
-(`detail::c2p_w_floor()`, with $\rho_{\max}$ widened by `kFaceSlack` so a state the
+solve and the bracket scan alike — so the EOS is never evaluated above the box, as long as
+$D \le \rho_{\max}\cosh w_{\max}$ (about $8\cdot10^4\,\rho_{\max}$ at the default
+$w_{\max} = 12$; beyond that $w_{\rm floor}$ stops at $w_{\max}$, plain `con2prim`
+evaluates above the box and reports `failed_no_bracket`, and `con2prim_safe` handles
+such a $D$ before solving) (`detail::c2p_w_floor()`, with $\rho_{\max}$ widened by `kFaceSlack` so a state the
 policy writes onto that face solves again; `c2p_above_floor()` is an acosh-free
 sufficient test for the hot path). Where the inner solve would bisect towards the face
 with the root below its iterate, it tests the face once and stops there if the root lies
@@ -289,6 +295,10 @@ branch-free ($S_\parallel$ via $S_iB^i$ with a guarded $|B|$, $S_\perp^2$ clampe
 $Y_e \in [y_{lo}, y_{hi}]$ (the table's range), $s \in [s_{\min}(\rho, Y_e),
 s_{\max}(\rho, Y_e)]$ (the physical window, `srange()`), $w \le w_{\rm cap}$. Unset fields
 default to the EOS's density box and $W \le 100$ (`default_projection(eos, rho_min)`).
+$\rho_{\max}$ is clamped to the top of the density box and $w_{\rm cap}$ to the solver's
+default $w_{\max} = 12$: con2prim searches neither beyond, so a state projected past them
+would not solve again (a caller who lowers `Con2PrimOptions::w_max` keeps it at or above
+$w_{\rm cap}$).
 $w \ge 0$ is not a face: $w$ is a magnitude. Each face is tested with the slack
 `kFaceSlack` $= 10^{-7}$ (relative to the window's width for $s$, to the value for $\rho$
 and $w$; one ulp for $Y_e$), so that a state written exactly onto a face is a fixed
