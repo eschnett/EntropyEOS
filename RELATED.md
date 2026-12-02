@@ -25,6 +25,10 @@ function — is an established idea, previously realized in different variables.
 - **F. X. Timmes & F. D. Swesty**, *Astrophys. J. Suppl.* **126**, 501 (2000) — the same
   construction applied to the $e^\pm$ EOS (`helmholtz`); the paper that made "interpolate one
   potential, differentiate for the rest" standard practice in stellar astrophysics.
+  Since 2.0.0 EntropyEOS also offers this route directly, as an opt-in second view that
+  fits the free energy itself ([`eos-free-energy.md`](eos-free-energy.md)); evaluated in
+  $(\rho, s)$ it needs only second derivatives of the fit, so cubic rather than quintic
+  splines suffice there.
 - **G. A. Dilts**, *Phys. Rev. E* **73**, 066704 (2006),
   [arXiv:physics/0510195](https://arxiv.org/abs/physics/0510195) — *Consistent thermodynamic
   derivative estimates for tabular equations of state.* States the same pair of requirements

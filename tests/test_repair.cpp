@@ -849,13 +849,19 @@ TEST_CASE("repair_table: dirty-synthetic end-to-end with the 3D stage") {
   {
     RepairOptions precol_opts;
     precol_opts.spline_safe_3d = false;
+    // The 3D stage in isolation: the first-law refit (2.0.0, default on) is
+    // pinned off here and below, since it edits entropy after the 3D stage
+    // (and its guard reports the final counts, tests/test_free_energy_repair.cpp).
+    precol_opts.first_law_refit = false;
     eeos::repair_table(before_3d, precol_opts);
   }
   const size_t entropy_violations_before_3d = count_3d_fu_violations(before_3d, "entropy", 4);
   REQUIRE(entropy_violations_before_3d > 0); // sanity: the pattern is real
 
   RawTable table = eeos::make_synthetic_table(eeos::dirty_synthetic_options());
-  const RepairResult result = eeos::repair_table(table); // both stages on (default)
+  RepairOptions both_on; // both stages on (default)
+  both_on.first_law_refit = false;
+  const RepairResult result = eeos::repair_table(table, both_on);
 
   size_t entropy_remaining = 0, logenergy_remaining = 0;
   bool have_entropy = false, have_logenergy = false;
@@ -935,7 +941,14 @@ double logpress_d2(const RawTable &t, size_t irho, size_t jT, size_t kYe) {
 TEST_CASE("repair_table seam-blend: detects the planted seam and smooths it in all three fields") {
   RawTable table = eeos::make_synthetic_table(seam_only_options());
   const RawTable before = table;
-  const RepairResult result = eeos::repair_table(table, untrimmed());
+  // The seam stage in isolation: the planted seam (entropy scaled by
+  // 10^step, logenergy shifted by step/2 at every irho >= 15 of the hottest
+  // rows) also breaks the first law there, so the default first-law refit
+  // (2.0.0) edits columns outside the blend window. Pinned off so this test
+  // keeps checking the seam blend's own footprint.
+  RepairOptions opts = untrimmed();
+  opts.first_law_refit = false;
+  const RepairResult result = eeos::repair_table(table, opts);
 
   const RepairResult::SeamBlendSummary &b = result.seam_blend;
   CHECK(b.ran);

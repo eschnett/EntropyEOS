@@ -698,6 +698,18 @@ std::string append_repair_group(const std::string &path, const RepairResult &res
                      static_cast<std::uint64_t>(options.trim_t_hi_rows));
   write_attr_uint64(group.get(), "t_hi_rows_dropped",
                      static_cast<std::uint64_t>(result.t_hi_rows_dropped));
+  // 2.0.0 free-energy stages (RepairOptions::first_law_refit, default on, and
+  // free_energy_monotone) and the baryon mass they used.
+  write_attr_uint64(group.get(), "first_law_refit", options.first_law_refit ? 1u : 0u);
+  write_attr_uint64(group.get(), "free_energy_monotone", options.free_energy_monotone ? 1u : 0u);
+  write_attr_double(group.get(), "m_B_g", options.m_B_g);
+  write_attr_uint64(group.get(), "first_law_columns_refit",
+                     static_cast<std::uint64_t>(result.free_energy.columns_refit));
+  write_attr_uint64(group.get(), "first_law_columns_refit_skipped",
+                     static_cast<std::uint64_t>(result.free_energy.columns_refit_skipped));
+  write_attr_uint64(group.get(), "first_law_entropy_only", options.first_law_entropy_only ? 1u : 0u);
+  write_attr_uint64(group.get(), "first_law_columns_refit_rejected",
+                     static_cast<std::uint64_t>(result.free_energy.columns_refit_rejected));
   write_attr_string(group.get(), "tool_version", tool_version);
   write_attr_string(group.get(), "input_path", input_path);
   write_attr_uint64(group.get(), "input_fnv1a", static_cast<std::uint64_t>(input_fnv1a));

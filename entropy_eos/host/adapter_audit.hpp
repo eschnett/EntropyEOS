@@ -26,6 +26,7 @@
 
 #include "entropy_eos/core/defs.hpp"
 #include "entropy_eos/host/adapter_build.hpp"
+#include "entropy_eos/host/free_energy_build.hpp"
 #include "entropy_eos/host/check.hpp"
 #include "entropy_eos/host/table.hpp"
 
@@ -243,6 +244,10 @@ struct AdapterReport {
 // point is excluded from the surrounding class's statistics, but the audit
 // continues over the remaining points.
 AdapterReport check_adapter(const EntropyEOS &adapter, const RawTable &table,
+                             const AdapterCheckOptions &opts = AdapterCheckOptions());
+
+// 2.0.0: the same audit of the one-field representation (host/free_energy_build.hpp).
+AdapterReport check_adapter(const FreeEnergyEOS &adapter, const RawTable &table,
                              const AdapterCheckOptions &opts = AdapterCheckOptions());
 
 // True iff the report indicates something a caller should look at:

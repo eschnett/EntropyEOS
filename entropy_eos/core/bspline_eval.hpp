@@ -97,7 +97,12 @@ struct BsplineCell {
 
 EEOS_HOST_DEVICE inline BsplineCell bspline_cell(real x, real x0, real h, int n) {
   const real xi = (x - x0) / h;
-  const int i = bspline_clamp_int(static_cast<int>(std::floor(xi)), 0, n - 2);
+  // Clamp before the conversion to int: converting a NaN or an out-of-range value is
+  // undefined behaviour. A NaN x lands in cell 0 with t = NaN, so the result stays NaN.
+  real xc = xi;
+  if (!(xc >= real(0))) xc = real(0);
+  if (xc > static_cast<real>(n - 2)) xc = static_cast<real>(n - 2);
+  const int i = bspline_clamp_int(static_cast<int>(std::floor(xc)), 0, n - 2);
   return BsplineCell{i, xi - static_cast<real>(i)};
 }
 
@@ -222,6 +227,87 @@ EEOS_HOST_DEVICE inline BsplineEval3 bspline_eval3(const BsplineView3 &v, real x
   e.fxx = fxx / (v.hx * v.hx);
   e.fxu = fxu / (v.hx * v.hu);
   e.fuu = fuu / (v.hu * v.hu);
+  return e;
+}
+
+// 2.0.0: the derivative set the free-energy view's domain extensions need
+// (core/free_energy_eval.hpp): BsplineEval3's fields plus the third
+// derivatives fuuu, fxuu, fxxu and the mixed fyu. A cubic B-spline's third
+// derivatives are piecewise constant; at a cell boundary this returns the
+// value of the cell bspline_cell() picks, which at the box's upper seam is
+// the last interior cell (the one-sided value from inside the box).
+struct BsplineEval3D3 {
+  real f, fx, fu, fy, fxx, fxu, fuu;
+  real fuuu, fxuu, fxxu, fyu;
+};
+
+namespace detail {
+EEOS_HOST_DEVICE inline Basis4 bspline_d3basis(real /*t*/) { return Basis4{real(-1), real(3), real(-3), real(1)}; }
+} // namespace detail
+
+EEOS_HOST_DEVICE inline BsplineEval3D3 bspline_eval3_d3(const BsplineView3 &v, real x, real u, real y) {
+  const detail::BsplineCell cx = detail::bspline_cell(x, v.x0, v.hx, v.nx);
+  const detail::BsplineCell cu = detail::bspline_cell(u, v.u0, v.hu, v.nu);
+  const detail::BsplineCell cy = detail::bspline_cell(y, v.y0, v.hy, v.ny);
+
+  const detail::Basis4 Bx = detail::bspline_basis(cx.t), Dx = detail::bspline_dbasis(cx.t),
+                       Hx = detail::bspline_d2basis(cx.t);
+  const detail::Basis4 Bu = detail::bspline_basis(cu.t), Du = detail::bspline_dbasis(cu.t),
+                       Hu = detail::bspline_d2basis(cu.t), Tu = detail::bspline_d3basis(cu.t);
+  const detail::Basis4 By = detail::bspline_basis(cy.t), Dy = detail::bspline_dbasis(cy.t);
+
+  const real bx[4] = {Bx.b0, Bx.b1, Bx.b2, Bx.b3};
+  const real dx[4] = {Dx.b0, Dx.b1, Dx.b2, Dx.b3};
+  const real hx4[4] = {Hx.b0, Hx.b1, Hx.b2, Hx.b3};
+  const real bu[4] = {Bu.b0, Bu.b1, Bu.b2, Bu.b3};
+  const real du[4] = {Du.b0, Du.b1, Du.b2, Du.b3};
+  const real hu4[4] = {Hu.b0, Hu.b1, Hu.b2, Hu.b3};
+  const real tu4[4] = {Tu.b0, Tu.b1, Tu.b2, Tu.b3};
+  const real by[4] = {By.b0, By.b1, By.b2, By.b3};
+  const real dy[4] = {Dy.b0, Dy.b1, Dy.b2, Dy.b3};
+
+  const int nxp2 = v.nx + 2;
+  const int nup2 = v.nu + 2;
+
+  real f = 0, fx = 0, fu = 0, fy = 0, fxx = 0, fxu = 0, fuu = 0, fuuu = 0, fxuu = 0, fxxu = 0, fyu = 0;
+  for (int r = 0; r < 4; ++r) {
+    const int iy = cy.i + r;
+    for (int q = 0; q < 4; ++q) {
+      const int iu = cu.i + q;
+      const int base = nxp2 * (iu + nup2 * iy);
+      real sf = 0, sdx = 0, shx = 0;
+      for (int p = 0; p < 4; ++p) {
+        const real cc = v.c[base + cx.i + p];
+        sf += bx[p] * cc;
+        sdx += dx[p] * cc;
+        shx += hx4[p] * cc;
+      }
+      f += bu[q] * by[r] * sf;
+      fx += bu[q] * by[r] * sdx;
+      fxx += bu[q] * by[r] * shx;
+      fu += du[q] * by[r] * sf;
+      fy += bu[q] * dy[r] * sf;
+      fxu += du[q] * by[r] * sdx;
+      fuu += hu4[q] * by[r] * sf;
+      fuuu += tu4[q] * by[r] * sf;
+      fxuu += hu4[q] * by[r] * sdx;
+      fxxu += du[q] * by[r] * shx;
+      fyu += du[q] * dy[r] * sf;
+    }
+  }
+  const real ihx = real(1) / v.hx, ihu = real(1) / v.hu, ihy = real(1) / v.hy;
+  BsplineEval3D3 e;
+  e.f = f;
+  e.fx = fx * ihx;
+  e.fu = fu * ihu;
+  e.fy = fy * ihy;
+  e.fxx = fxx * ihx * ihx;
+  e.fxu = fxu * ihx * ihu;
+  e.fuu = fuu * ihu * ihu;
+  e.fuuu = fuuu * ihu * ihu * ihu;
+  e.fxuu = fxuu * ihx * ihu * ihu;
+  e.fxxu = fxxu * ihx * ihx * ihu;
+  e.fyu = fyu * ihy * ihu;
   return e;
 }
 

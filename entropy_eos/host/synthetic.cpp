@@ -145,6 +145,24 @@ void apply_offset(RawTable &table, const std::vector<OffsetDefect> &defects) {
   }
 }
 
+// Step 3, continued (2.0.0): tiny positive entropy (see LowEntropyDefect).
+void apply_low_entropy(RawTable &table, const std::vector<LowEntropyDefect> &defects) {
+  for (const LowEntropyDefect &d : defects) {
+    check_block(table, d.irho0, d.irho1, d.kYe0, d.kYe1, d.jT0, d.jT1, "LowEntropyDefect");
+    if (!(d.scale > 0.0)) {
+      throw std::invalid_argument("LowEntropyDefect: scale must be positive");
+    }
+    std::vector<double> &data = table.field("entropy");
+    for (size_t kYe = d.kYe0; kYe <= d.kYe1; ++kYe) {
+      for (size_t irho = d.irho0; irho <= d.irho1; ++irho) {
+        for (size_t jT = d.jT0; jT <= d.jT1; ++jT) {
+          data[table.index(irho, jT, kYe)] = std::ldexp(d.scale, static_cast<int>(jT - d.jT0));
+        }
+      }
+    }
+  }
+}
+
 // Step 4: smooth high-density power-law energy excess (see StiffenDefect).
 // Applied to the stored log10 representation: 10^v + A*(rho/rho_c)^alpha,
 // re-logged. No cutoff -- for alpha > 0 the term is negligible well below
@@ -296,12 +314,55 @@ RawTable make_synthetic_table(const SyntheticOptions &opts) {
     table.add_field("mu_e", std::move(mu_e));
   }
 
+  // 2.0.0: the composition datasets build_composition() reads (see
+  // SyntheticOptions::with_composition), replacing the auxiliary mu_e.
+  if (opts.with_composition) {
+    const size_t n = nrho * ntemp * nye;
+    std::vector<double> mu_e(n), muhat(n), munu(n), Xn(n), Xp(n), Xa(n), Xh(n), Xl(n), Abar(n), Zbar(n);
+    auto norm = [](const std::vector<double> &axis, size_t i) {
+      return (axis[i] - axis.front()) / (axis.back() - axis.front());
+    };
+    for (size_t kYe = 0; kYe < nye; ++kYe) {
+      for (size_t jT = 0; jT < ntemp; ++jT) {
+        for (size_t irho = 0; irho < nrho; ++irho) {
+          const double a = norm(logrho, irho), b = norm(logtemp, jT), c = norm(ye, kYe);
+          const size_t idx = table.index(irho, jT, kYe);
+          mu_e[idx] = 5 + 20 * a + 3 * b + 40 * c + 2 * a * b * c;
+          muhat[idx] = 2 + 30 * a - b + 10 * c;
+          munu[idx] = mu_e[idx] - muhat[idx];
+          Xn[idx] = 0.1 + 0.2 * a;
+          Xp[idx] = 0.1 + 0.1 * b;
+          Xa[idx] = 0.1 + 0.1 * c;
+          Xl[idx] = 0.05 * a * b;
+          Xh[idx] = 1 - Xn[idx] - Xp[idx] - Xa[idx] - Xl[idx];
+          Abar[idx] = 50 + 10 * a + 20 * c + 5 * a * b;
+          Zbar[idx] = 20 + 5 * b + 8 * c;
+        }
+      }
+    }
+    if (table.has_field("mu_e")) {
+      table.field("mu_e") = std::move(mu_e);
+    } else {
+      table.add_field("mu_e", std::move(mu_e));
+    }
+    table.add_field("muhat", std::move(muhat));
+    table.add_field("munu", std::move(munu));
+    table.add_field("Xn", std::move(Xn));
+    table.add_field("Xp", std::move(Xp));
+    table.add_field("Xa", std::move(Xa));
+    table.add_field("Xh", std::move(Xh));
+    table.add_field("Xl", std::move(Xl));
+    table.add_field("Abar", std::move(Abar));
+    table.add_field("Zbar", std::move(Zbar));
+  }
+
   // Defect pipeline, fixed order (see make_synthetic_table()'s doc comment):
-  // flatten, wiggle, offset, stiffen, seam, seed, setvalue (setvalue last so
+  // flatten, wiggle, offset, low_entropy, stiffen, seam, seed, setvalue (setvalue last so
   // a planted Inf/NaN cannot be perturbed by anything after it).
   apply_flatten(table, opts.flatten);
   apply_wiggle(table, opts.wiggle);
   apply_offset(table, opts.offset);
+  apply_low_entropy(table, opts.low_entropy);
   apply_stiffen(table, opts.stiffen);
   apply_seam(table, opts.seam);
   for (const SeededViolation &v : opts.seed) {
@@ -335,6 +396,15 @@ SyntheticOptions dirty_synthetic_options() {
   // round number) is chosen with that margin in mind so every entry in the
   // block lands below zero.
   opts.offset.push_back(OffsetDefect{"entropy", 0, 3, 0, 2, 0, 2, -50.0});
+
+  // 2.0.0: a rising free energy at positive entropy (HANDOFF WP2/WP5;
+  // mimics DD2's cold matter, where Phi = eps - T s rises with T over the
+  // coldest rows). s = 0.1, 0.2, 0.4 kB/baryon at jT 0..2 against the
+  // model's 1.5 g ~ 2.1 there, so Phi rises over those rows; the row above
+  // has s ~ 35, so the entropy stays increasing. Placed away from every
+  // other block (flatten irho 5-15, wiggle irho 30-35, offset irho 0-3, the
+  // stiffened corner's irho >= 31, the seam's top T rows).
+  opts.low_entropy.push_back(LowEntropyDefect{22, 24, 6, 7, 0, 2, 0.1});
 
   // Mimics the LS220/SRO acausal high-density corner (eos-causality-repair.md
   // S2): a smooth rho^2 energy excess that makes the *constructed* U

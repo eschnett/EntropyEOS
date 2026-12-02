@@ -261,7 +261,8 @@ CheckClassResult class_from_monotonicity_audit(const MonotonicityAudit &audit, c
 }
 
 // --- B. Node round trip and fidelity -------------------------------------
-void audit_nodes(const EntropyEOSView &view, const RawTable &table, double kappa, double conv_t,
+template <class View>
+void audit_nodes(const View &view, const RawTable &table, double kappa, double conv_t,
                   size_t node_stride, size_t worst_n, double tol_roundtrip, CheckClassResult &out_roundtrip,
                   CheckClassResult &out_delta_T, CheckClassResult &out_delta_p,
                   QuantileStats &out_delta_T_q, QuantileStats &out_delta_p_q, bool &any_fatal,
@@ -387,7 +388,8 @@ void audit_nodes(const EntropyEOSView &view, const RawTable &table, double kappa
 }
 
 // --- C. Physicality soak --------------------------------------------------
-void audit_soak(const EntropyEOSView &view, const AdapterCheckOptions &opts, CheckClassResult &out_that,
+template <class View>
+void audit_soak(const View &view, const AdapterCheckOptions &opts, CheckClassResult &out_that,
                  CheckClassResult &out_p, CheckClassResult &out_cs2_pos, CheckClassResult &out_cs2_acaus,
                  size_t &maxiter_count, size_t iters_hist[64], double &evals_per_sec, bool &any_fatal,
                  std::vector<std::string> &fatal_messages) {
@@ -516,7 +518,8 @@ void audit_soak(const EntropyEOSView &view, const AdapterCheckOptions &opts, Che
 // into the matching s, so both the "inside" and "outside" evaluate() calls
 // land at the intended (x,u) pair via the same T-solve path a real caller
 // takes -- not a back door into the spline internals.
-void audit_seam_jumps(const EntropyEOSView &view, size_t worst_n, CheckClassResult &out) {
+template <class View>
+void audit_seam_jumps(const View &view, size_t worst_n, CheckClassResult &out) {
   constexpr double kOffset = 1e-7;
   constexpr int kNa = 40, kNb = 20;
   constexpr double kTiny = 1e-300;
@@ -619,7 +622,8 @@ size_t axis_samples(int n_nodes, size_t refine) {
   return static_cast<size_t>(n_nodes - 1) * refine + 1;
 }
 
-void audit_ext_band(const EntropyEOSView &view, const AdapterCheckOptions &opts, Band band,
+template <class View>
+void audit_ext_band(const View &view, const AdapterCheckOptions &opts, Band band,
                      std::vector<CheckClassResult> &out, size_t &n_samples) {
   const std::string suffix = std::string("ext_") + kBandNames[static_cast<int>(band)] + "_";
   const size_t refine = opts.ext_band_refine;
@@ -645,16 +649,16 @@ void audit_ext_band(const EntropyEOSView &view, const AdapterCheckOptions &opts,
                       : band == Band::u_high ? view.u_ext_hi
                       : band == Band::x_low  ? view.x_ext_lo
                                               : view.x_ext_hi;
-  const double h = u_band ? view.sigma.hu : view.sigma.hx;
+  const double h = u_band ? view.grid().hu : view.grid().hx;
   const int ext_cells = std::max(1, static_cast<int>(std::lround(std::fabs(edge - seam) / h)));
   const size_t n_band = static_cast<size_t>(ext_cells) * refine;
   const double d_band = (edge - seam) / static_cast<double>(n_band);
 
   // The two other axes, over their physical ranges.
-  const size_t n_a = u_band ? axis_samples(view.sigma.nx, other) : axis_samples(view.sigma.nu, other);
+  const size_t n_a = u_band ? axis_samples(view.grid().nx, other) : axis_samples(view.grid().nu, other);
   const double a_lo = u_band ? view.x_lo : view.u_lo;
   const double a_hi = u_band ? view.x_hi : view.u_hi;
-  const size_t n_y = axis_samples(view.sigma.ny, other);
+  const size_t n_y = axis_samples(view.grid().ny, other);
 
   n_samples = n_band * n_a * n_y;
 
@@ -664,7 +668,6 @@ void audit_ext_band(const EntropyEOSView &view, const AdapterCheckOptions &opts,
   std::vector<Accum> local_sig(static_cast<size_t>(nthreads), Accum(opts.worst_n));
   std::vector<Accum> local_cs2neg(static_cast<size_t>(nthreads), Accum(opts.worst_n));
 
-  const detail::ExtSpec sig_spec = view.sigma_ext_spec();
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
@@ -685,7 +688,7 @@ void audit_ext_band(const EntropyEOSView &view, const AdapterCheckOptions &opts,
         const double u = u_band ? c : a;
 
         const EOSPoint pt = view.eval_at(x, u, y, 0u, 0);
-        const double sigma_u = detail::aeval_extended(view.sigma, x, u, y, sig_spec).fu;
+        const double sigma_u = view.sigma_fu(x, u, y).fu;
 
         Loc loc;
         loc.rho = std::pow(10.0, x);
@@ -729,14 +732,15 @@ void audit_ext_band(const EntropyEOSView &view, const AdapterCheckOptions &opts,
 
 // The u_hi seam walk that reports where M3g's causal slope clamp binds and
 // where it lost to the monotonicity floor (eos-causal-tail.md S3).
-void audit_causal_clamp_seam(const EntropyEOSView &view, const AdapterCheckOptions &opts, size_t &n,
+template <class View>
+void audit_causal_clamp_seam(const View &view, const AdapterCheckOptions &opts, size_t &n,
                               size_t &active, size_t &floor_wins) {
   n = active = floor_wins = 0;
   const size_t other = opts.ext_band_other_refine;
   if (other == 0 || opts.ext_band_refine == 0) return;
 
-  const size_t n_x = axis_samples(view.sigma.nx, other);
-  const size_t n_y = axis_samples(view.sigma.ny, other);
+  const size_t n_x = axis_samples(view.grid().nx, other);
+  const size_t n_y = axis_samples(view.grid().ny, other);
 
   const int nthreads = max_threads();
   std::vector<size_t> local_active(static_cast<size_t>(nthreads), 0),
@@ -769,16 +773,14 @@ void audit_causal_clamp_seam(const EntropyEOSView &view, const AdapterCheckOptio
   }
 }
 
-} // namespace
-
-AdapterReport check_adapter(const EntropyEOS &adapter, const RawTable &table,
-                             const AdapterCheckOptions &opts) {
+template <class EOS>
+AdapterReport check_adapter_impl(const EOS &adapter, const RawTable &table, const AdapterCheckOptions &opts) {
   AdapterReport report;
   report.kappa = adapter.kappa();
   report.m_B_star_g = adapter.m_B_star_g();
   report.soak_n = opts.soak_n;
 
-  const EntropyEOSView view = adapter.view();
+  const auto view = adapter.view();
 
   // Reconstruct conv_t (== MeV_to_erg / (m_B_table_g * c^2)) from the two
   // scalars the report itself carries (kappa, m_B_star_g) rather than
@@ -835,6 +837,16 @@ AdapterReport check_adapter(const EntropyEOS &adapter, const RawTable &table,
   report.fatal_messages = std::move(fatal_messages);
   report.status = any_fatal ? Status::fatal : Status::ok;
   return report;
+}
+
+} // namespace
+
+AdapterReport check_adapter(const EntropyEOS &adapter, const RawTable &table, const AdapterCheckOptions &opts) {
+  return check_adapter_impl(adapter, table, opts);
+}
+
+AdapterReport check_adapter(const FreeEnergyEOS &adapter, const RawTable &table, const AdapterCheckOptions &opts) {
+  return check_adapter_impl(adapter, table, opts);
 }
 
 bool adapter_needs_attention(const AdapterReport &report) {

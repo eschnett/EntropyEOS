@@ -7,9 +7,10 @@
 # release's defaults, writes <file>_repaired.h5 and <NAME>_repair.log next to
 # the input, and checks that the output is a one-run fixed point (a second
 # eos_repair --check-only finds nothing to change). With --test it then runs
-# tools/eos_test's table, adapter and con2prim checks on the repaired table
-# with that table's baryon-mass convention, which is the one per-table fact
-# the checks need: eos_repair itself is m_B-independent.
+# tools/eos_test's table, adapter and con2prim checks on the repaired table.
+# Both tools get the table's baryon-mass convention, the one per-table fact
+# they need: since 2.0.0 the repair's default first-law refit (CODE.md
+# milestone M5f) uses m_B, so eos_repair is no longer m_B-independent.
 #
 # Since 1.3.0 every table is repaired with eos_repair's defaults, so the
 # table registry below carries no per-table repair options (CODE.md
@@ -51,7 +52,7 @@ checked) successfully; 1 otherwise; 64 on a usage error.
 EOF
 }
 
-# table_info NAME -- sets FILE (input file name), MB (eos_test baryon-mass
+# table_info NAME -- sets FILE (input file name), MB (eos_repair and eos_test baryon-mass
 # arguments; empty means the amu default), MB_NAME and SOURCE. Returns 1 for
 # an unknown name.
 table_info() {
@@ -192,7 +193,8 @@ for name in $NAMES; do
 
   echo "=== $name: $in -> $out"
   rc=0
-  "$REPAIR" "$in" "$out" --log "$log" || rc=$?
+  # shellcheck disable=SC2086 # $MB is empty or two words
+  "$REPAIR" "$in" "$out" --log "$log" $MB || rc=$?
   if [ "$rc" -gt 1 ]; then
     echo "FAIL: $name: eos_repair exited $rc"
     rm -f "$out"
@@ -204,7 +206,8 @@ for name in $NAMES; do
   # One run must be a fixed point (CODE.md milestone M3j): a second pass on
   # the output finds nothing to change and exits 0.
   rc=0
-  "$REPAIR" --check-only "$out" >/dev/null 2>&1 || rc=$?
+  # shellcheck disable=SC2086
+  "$REPAIR" --check-only "$out" $MB >/dev/null 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "FAIL: $name: $out is not a fixed point (eos_repair --check-only exited $rc)"
     status=1

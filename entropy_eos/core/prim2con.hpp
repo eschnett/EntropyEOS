@@ -51,9 +51,21 @@ struct Prim2ConOut {
 // cos_vB in [-1,1] is the cosine of the angle between v and B; its value is
 // irrelevant (never affects the result) when B2 == 0 or w == 0, since v_par
 // and v_perp both then reduce to values independent of direction.
-EEOS_HOST_DEVICE inline Prim2ConOut prim2con(const EntropyEOSView &eos, real rho, real s, real ye, real w,
+// prim2con at an EOS point already evaluated at (rho, s, ye) (2.0.0): the
+// projection's face solves need the point for the state's enthalpy before
+// they can choose the velocity direction, and this spares them a second
+// evaluation. prim2con() is exactly evaluate() followed by this.
+EEOS_HOST_DEVICE inline Prim2ConOut prim2con_at(const EOSPoint &pt, real rho, real ye, real w, real B2,
+                                                real cos_vB);
+
+template <class EOS>
+EEOS_HOST_DEVICE inline Prim2ConOut prim2con(const EOS &eos, real rho, real s, real ye, real w,
                                               real B2, real cos_vB, real u_guess = detail::p2c_nan()) {
-  const EOSPoint pt = eos.evaluate(rho, s, ye, u_guess);
+  return prim2con_at(eos.evaluate(rho, s, ye, u_guess), rho, ye, w, B2, cos_vB);
+}
+
+EEOS_HOST_DEVICE inline Prim2ConOut prim2con_at(const EOSPoint &pt, real rho, real ye, real w, real B2,
+                                                real cos_vB) {
 
   const real W = std::cosh(w);
   const real v = std::tanh(w);
@@ -114,7 +126,8 @@ EEOS_HOST_DEVICE inline Prim2ConOut prim2con(const EntropyEOSView &eos, real rho
 // form, then reconstructs the Cartesian S[3] from (S_par, S_perp) via the
 // same (b, perpendicular-direction) basis used internally -- trivial
 // algebra, no new physics.
-EEOS_HOST_DEVICE inline Prim2ConOut prim2con(const EntropyEOSView &eos, real rho, real s, real ye, real w,
+template <class EOS>
+EEOS_HOST_DEVICE inline Prim2ConOut prim2con(const EOS &eos, real rho, real s, real ye, real w,
                                               const real v_dir[3], const real B[3], real S_out[3],
                                               real u_guess = detail::p2c_nan()) {
   const real B2 = B[0] * B[0] + B[1] * B[1] + B[2] * B[2];

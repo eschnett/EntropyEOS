@@ -7,10 +7,12 @@
 
 #pragma once
 
+#include <limits>
+
 namespace eeos {
 
-// Working precision throughout the library. `float` variants are a possible
-// future GPU specialization (see CODE.md "Environment"); not attempted yet.
+// Working precision throughout the library (double only; 2.0.0 decided
+// against a single-precision port, see CODE.md "Open decisions").
 using real = double;
 
 } // namespace eeos
@@ -48,60 +50,43 @@ constexpr unsigned flag_maxiter = 1u << 5;       // inner (T-)solve hit the iter
 // Bits 6-7 are reserved for future core/con2prim.hpp solver flags, so that the
 // M3e policy bits below can be masked off as one contiguous group.
 
-// M3e invalid-state policy flags (core/state_policy.hpp; design doc
-// con2prim-entropy-rapidity.md S11). These describe what the POLICY LAYER did
-// to a state, never what the EOS evaluation found -- a caller can therefore
-// separate "the table extension was used" (bits 0-5 above) from "the state was
-// repaired/excised" (bits 8-16) by masking. All of them are set on
-// Con2PrimSafeOut::policy_flags, whose value 0 means "the input was already
-// policy-valid and the output conservatives are the input, bit-identically".
-//
-// Bits 8-16 (contiguous group, see flag_pol_any below; bit 16 was added in
-// 1.1.0, after 8-15 had filled up):
-constexpr unsigned flag_pol_atmosphere = 1u << 8;   // the whole state was replaced by the atmosphere
-                                                    // (hydro excision: rho = rho_atm, s = s_atm, v = 0,
-                                                    // Ye per policy, B^2 passed through)
-constexpr unsigned flag_pol_ceiling = 1u << 9;      // a collapse ceiling (D_max/tau_max, or the
-                                                    // outer-function "tau above the hottest state"
-                                                    // diagnosis) was exceeded; the state was excised to
-                                                    // atmosphere (then flag_pol_atmosphere is set too) or
-                                                    // projected onto the ceiling primitives
-constexpr unsigned flag_pol_s_floored = 1u << 10;   // s was raised to the PHYSICAL srange(rho,Ye).s_min
-                                                    // (also: tau below the coldest compatible value)
-constexpr unsigned flag_pol_s_ceiled = 1u << 11;    // s was lowered to the PHYSICAL srange(rho,Ye).s_max
-constexpr unsigned flag_pol_w_capped = 1u << 12;    // rapidity was clamped into [0, w_cap] (either end)
-constexpr unsigned flag_pol_rho_ceiled = 1u << 13;  // rho was lowered to rho_ceiling without a full
-                                                    // atmosphere reset: rest mass was removed
-constexpr unsigned flag_pol_ye_clamped = 1u << 14;  // Ye was clamped into the table's [y_lo, y_hi]
-constexpr unsigned flag_pol_nonfinite = 1u << 15;   // a non-finite (or D <= 0) input was seen; the state
-                                                    // was excised to atmosphere (flag_pol_atmosphere too)
-constexpr unsigned flag_pol_rho_floored = 1u << 16; // rho was raised to rho_atm without a full
-                                                    // atmosphere reset: rho*cosh(w) > D, so rest mass
-                                                    // (and momentum) was added. The s-floor branch of
-                                                    // con2prim_safe() is where this happens; a w cap
-                                                    // raises rho too but preserves D, and does not set it
+// The state-policy flags (core/state_policy.hpp; CODE.md "State policy").
+// 2.0.0 (EntropyEOS.jl 2.0.0) replaced the 1.x one-layer policy by two
+// levels -- a projection onto the valid range (con2prim_safe()) and the
+// application's physics on top of it (apply_policy()) -- and renumbered these
+// bits. Bits 8-17 are contiguous (flag_pol_any); bits 6-7 stay reserved for
+// solver flags. All are set on Con2PrimSafeOut::policy_flags, whose value 0
+// means "the input was already valid, and the output conservatives are the
+// input, bit for bit". Each face flag names the bound it hit, FLOORED for a
+// lower and CEILED for an upper one, and the returned state lies on it.
+constexpr unsigned flag_pol_atmosphere = 1u << 8;     // level 2 replaced the state by the atmosphere
+constexpr unsigned flag_pol_nonfinite = 1u << 9;      // non-finite input, D <= 0 or B^2 < 0: no closest valid state
+constexpr unsigned flag_pol_not_converged = 1u << 10; // the solve failed, but a valid state lies inside the range
+constexpr unsigned flag_pol_rho_floored = 1u << 11;   // rho on rho_min: S lowered, D raised if below rho_min
+constexpr unsigned flag_pol_rho_ceiled = 1u << 12;    // rho on rho_max: D lowered, rest mass removed
+constexpr unsigned flag_pol_ye_floored = 1u << 13;    // Ye on the table's lower bound
+constexpr unsigned flag_pol_ye_ceiled = 1u << 14;     // Ye on the table's upper bound
+constexpr unsigned flag_pol_s_floored = 1u << 15;     // s on the physical window's minimum: tau raised
+constexpr unsigned flag_pol_s_ceiled = 1u << 16;      // s on the physical window's maximum: tau lowered
+constexpr unsigned flag_pol_w_ceiled = 1u << 17;      // w on w_cap: S lowered
 
-// Either density clamp. Two bits: test it with `flags & flag_pol_rho_clamped`,
-// never with `==`. (Before 1.1.0 this was bit 13 alone, which only the ceiling
-// ever set; that bit is now flag_pol_rho_ceiled.)
+// Either density face, either Ye face. Test with `flags & mask`, never `==`.
 constexpr unsigned flag_pol_rho_clamped = flag_pol_rho_floored | flag_pol_rho_ceiled;
+constexpr unsigned flag_pol_ye_clamped = flag_pol_ye_floored | flag_pol_ye_ceiled;
 
-// Mask of every M3e policy bit -- `flags & flag_pol_any` answers "did the
-// policy layer touch this point?" without enumerating the bits.
-constexpr unsigned flag_pol_any = flag_pol_atmosphere | flag_pol_ceiling | flag_pol_s_floored |
-                                  flag_pol_s_ceiled | flag_pol_w_capped | flag_pol_rho_ceiled |
-                                  flag_pol_ye_clamped | flag_pol_nonfinite | flag_pol_rho_floored;
+// Mask of every policy bit: `flags & flag_pol_any` answers "did the policy
+// layer touch this point?".
+constexpr unsigned flag_pol_any = flag_pol_atmosphere | flag_pol_nonfinite | flag_pol_not_converged |
+                                  flag_pol_rho_floored | flag_pol_rho_ceiled | flag_pol_ye_floored |
+                                  flag_pol_ye_ceiled | flag_pol_s_floored | flag_pol_s_ceiled | flag_pol_w_ceiled;
 
-// Point flags describing the returned sound speed (1.2.0). Like bits 0-5 they
-// say what the EOS evaluation found, not what anyone did about it: the
-// returned EOSPoint::cs2 is the fitted potential's own value and is never
-// clamped (the con2prim Newton consumes it, and a clamped value would belong to
-// no single U -- eos-causality-repair.md S1). They sit above the policy group
-// so that group stays contiguous. The residual in-box sources on real tables
-// are the documented sigma_T pockets (CODE.md open decision 4); signal_cs2()
-// (core/adapter_eval.hpp) is the clamped value for characteristic speeds.
-constexpr unsigned flag_cs2_acausal = 1u << 17;     // !(cs2 < 1): superluminal sound speed (or NaN)
-constexpr unsigned flag_cs2_nonpositive = 1u << 18; // !(cs2 > 0): imaginary sound speed (or NaN)
+// Point flags describing the returned sound speed (1.2.0; bits 17/18 until
+// 2.0.0). Like bits 0-5 they say what the EOS evaluation found: the returned
+// EOSPoint::cs2 is the potential's own value and is never clamped (the
+// con2prim Newton consumes it). signal_cs2() is the clamped value for
+// characteristic speeds.
+constexpr unsigned flag_cs2_acausal = 1u << 18;     // !(cs2 < 1): superluminal sound speed (or NaN)
+constexpr unsigned flag_cs2_nonpositive = 1u << 19; // !(cs2 > 0): imaginary sound speed (or NaN)
 
 // Either sound-speed flag: `flags & flag_cs2_out_of_range` answers "is the
 // returned cs2 outside (0, 1)?".
@@ -112,5 +97,15 @@ constexpr unsigned flag_cs2_out_of_range = flag_cs2_acausal | flag_cs2_nonpositi
 // flag above was set or a value was adjusted; `fatal` means the result must
 // not be trusted (e.g. a structural problem in the input).
 enum class Status { ok, repaired, fatal };
+
+// A quiet NaN, the "no value" of every optional real argument (a cold start's
+// u_guess, s_guess, w_guess).
+EEOS_HOST_DEVICE inline real nan_real() { return std::numeric_limits<real>::quiet_NaN(); }
+
+// 2.0.0 (EntropyEOS.jl 2.0.0): the slack with which a face of the valid
+// range is tested (core/state_policy.hpp), relative to the value for rho
+// and w and to the window's width for s. Also widens the density box's top
+// for con2prim's search, so that a state written onto that face solves again.
+constexpr real kFaceSlack = real(1e-7);
 
 } // namespace eeos

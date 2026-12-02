@@ -260,7 +260,8 @@ void mark_box3d(std::vector<char> &marked, int nrho, int ntemp, int nye, int i, 
 // OR, respectively), so the `#pragma omp critical` below -- entered only on
 // an actual violation -- does not introduce any nondeterminism.
 size_t audit3d_and_mark(int nrho, int ntemp, int nye, const std::vector<double> &data, int refine_xy,
-                         int refine_u, double slope_floor, int window, std::vector<char> &marked) {
+                         int refine_u, double slope_floor, int window, std::vector<char> &marked,
+                         std::vector<unsigned> *col_counts = nullptr) {
   const Bspline3 fit = fit_bspline_3d(nrho, ntemp, nye, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, data);
   const BsplineView3 view = fit.view();
 
@@ -336,7 +337,11 @@ size_t audit3d_and_mark(int nrho, int ntemp, int nye, const std::vector<double> 
 #ifdef _OPENMP
 #pragma omp critical
 #endif
-          { mark_box3d(marked, nrho, ntemp, nye, i, j, k, window); }
+          {
+            mark_box3d(marked, nrho, ntemp, nye, i, j, k, window);
+            // 2.0.0: per (irho, kYe) cell, for the first-law stage's guard.
+            if (col_counts != nullptr) ++(*col_counts)[static_cast<size_t>(i + nrho * k)];
+          }
         }
       }
     }
@@ -724,7 +729,9 @@ struct CausalAuditCounts {
 // count or scheduling.
 CausalAuditCounts causal_audit(const BsplineView3 &sv, const BsplineView3 &lv, int nrho, int ntemp,
                                 int nye, double energy_shift, int refine_xy, int refine_u,
-                                double cs2_max, double cs2_cap, std::vector<int> *node_start) {
+                                double cs2_max, double cs2_cap, std::vector<int> *node_start,
+                                std::vector<unsigned> *col_viol = nullptr,
+                                std::vector<unsigned> *col_bad = nullptr) {
   const int refine_x = std::max(refine_xy, 1);
   const int refine_uc = std::max(refine_u, 1);
   const int count_x = (nrho - 1) * refine_x + 1;
@@ -847,15 +854,17 @@ CausalAuditCounts causal_audit(const BsplineView3 &sv, const BsplineView3 &lv, i
         lg.fuu *= inv_hu * inv_hu;
 
         const CausalSample cs = causal_sample(sg, lg, energy_shift);
-        bool violating = false;
+        bool violating = false, bad = false;
         if (!cs.ok) {
           ++indeterminate;
+          bad = true;
         } else {
           if (cs.cs2 > cs2_max_seen) {
             cs2_max_seen = cs.cs2;
           }
           if (cs.cs2 <= 0.0) {
             ++nonpositive;
+            bad = true;
           }
           if (cs.cs2 >= cs2_cap) {
             ++near_cap;
@@ -863,6 +872,17 @@ CausalAuditCounts causal_audit(const BsplineView3 &sv, const BsplineView3 &lv, i
           if (cs.cs2 >= cs2_max) {
             violating = true;
             ++violations;
+          }
+        }
+        // 2.0.0: per (irho, kYe) cell, for the first-law stage's guard.
+        if ((violating && col_viol != nullptr) || (bad && col_bad != nullptr)) {
+          const size_t cell = static_cast<size_t>(std::min(ix / refine_x, nrho - 2) + nrho * ky);
+          std::vector<unsigned> *target = violating ? col_viol : col_bad;
+          if (target != nullptr) {
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+            ++(*target)[cell];
           }
         }
 
@@ -1742,69 +1762,318 @@ CausalEnvelope causal_envelope(const std::vector<double> &h, double eps_node, do
   return out;
 }
 
-RepairResult repair_table(RawTable &table, const RepairOptions &options) {
-  // Validate every listed field before touching any of them, so a throw
-  // leaves `table` completely untouched (CODE.md: structural problems mean
-  // a broken file and must not be partially "fixed" on the way to being
-  // reported).
-  for (const std::string &field : options.fields) {
-    if (!table.has_field(field)) {
-      throw std::runtime_error("repair_table: table has no field '" + field + "'");
+// --- 2.0.0 free-energy consistency stages (repair.hpp, RepairOptions::
+// free_energy_monotone / first_law_refit; HANDOFF WP5) ------------------------
+
+namespace {
+
+// Pool-adjacent-violators: the weighted least-squares projection of v onto
+// non-increasing sequences.
+std::vector<double> pava_nonincreasing(const std::vector<double> &v, const std::vector<double> &w) {
+  std::vector<double> val, wt;
+  std::vector<size_t> len;
+  for (size_t i = 0; i < v.size(); ++i) {
+    val.push_back(v[i]);
+    wt.push_back(w[i]);
+    len.push_back(1);
+    while (val.size() >= 2 && val[val.size() - 2] < val.back()) {
+      const size_t n = val.size();
+      const double W = wt[n - 2] + wt[n - 1];
+      val[n - 2] = (wt[n - 2] * val[n - 2] + wt[n - 1] * val[n - 1]) / W;
+      wt[n - 2] = W;
+      len[n - 2] += len[n - 1];
+      val.pop_back();
+      wt.pop_back();
+      len.pop_back();
     }
-    min_slope_for(field, options); // throws std::invalid_argument if unknown
-    for (double v : table.field(field)) {
-      if (!std::isfinite(v)) {
-        throw std::runtime_error("repair_table: field '" + field + "' has a non-finite value");
+  }
+  std::vector<double> out;
+  for (size_t b = 0; b < val.size(); ++b)
+    for (size_t k = 0; k < len[b]; ++k) out.push_back(val[b]);
+  return out;
+}
+
+// Counts of check_table()'s first_law_bracket intervals and
+// free_energy_rising columns over the whole table (the same definitions:
+// no tolerance).
+void fe_counts(const RawTable &t, double m_B, size_t &bracket, size_t &rising) {
+  const std::vector<double> &S = t.field("entropy"), &L = t.field("logenergy");
+  const double shift = t.energy_shift();
+  bracket = rising = 0;
+  for (size_t k = 0; k < t.nye(); ++k)
+    for (size_t i = 0; i < t.nrho(); ++i) {
+      double phi0 = 0;
+      bool rise = false;
+      for (size_t j = 0; j < t.ntemp(); ++j) {
+        const double m = MeV_to_erg / m_B * t.temp(j);
+        const double e = std::pow(10.0, L[t.index(i, j, k)]) - shift;
+        const double phi = e - m * S[t.index(i, j, k)];
+        if (j == 0) phi0 = phi;
+        if (phi0 - phi < 0) rise = true;
+        if (j + 1 < t.ntemp()) {
+          const double m1 = MeV_to_erg / m_B * t.temp(j + 1);
+          const double ds = S[t.index(i, j + 1, k)] - S[t.index(i, j, k)];
+          if (ds > 0) {
+            const double e1 = std::pow(10.0, L[t.index(i, j + 1, k)]) - shift;
+            const double th = ((e1 - e) / ds - m) / (m1 - m);
+            if (!(th >= 0 && th <= 1)) ++bracket;
+          }
+        }
+      }
+      rising += rise;
+    }
+}
+
+// One (rho, Ye) column in the stages' variables: m_j = T_j MeV/m_B, the
+// stored entropy s_j and logenergy L_j, eps_j = 10^L_j - shift, Phi_j =
+// eps_j - m_j s_j, and r_j, a bound on the rounding error of Phi_j as
+// computed from the stored representation (the error of 10^L grows like
+// |L| ln 10 ulps of eps + shift). Every test and margin below is per row:
+// a column-wide bound would be set by the hottest rows (m s up to ~1e24
+// erg/g at low density), swamp the cold rows' Phi differences, and make
+// the margins larger than the cold rows' energy steps.
+struct FeColumn {
+  size_t n = 0;
+  std::vector<double> m, s, L, e, phi, r;
+  void load(const std::vector<double> &S, const std::vector<double> &Lf, const RawTable &t, size_t i, size_t k,
+            const std::vector<double> &mm, double shift) {
+    n = mm.size();
+    m = mm;
+    s.resize(n);
+    L.resize(n);
+    e.resize(n);
+    phi.resize(n);
+    r.resize(n);
+    const double u = std::numeric_limits<double>::epsilon();
+    for (size_t j = 0; j < n; ++j) {
+      s[j] = S[t.index(i, j, k)];
+      L[j] = Lf[t.index(i, j, k)];
+      const double p = std::pow(10.0, L[j]);
+      e[j] = p - shift;
+      phi[j] = e[j] - m[j] * s[j];
+      r[j] = 8 * u * ((1 + 2.302585092994046 * std::fabs(L[j])) * p + std::fabs(m[j] * s[j]));
+    }
+  }
+  double r2(size_t j) const { return std::max(r[j], r[j + 1]); } // interval j, j+1
+};
+
+// The new logenergy of a column whose eps changes to e_new at the rows
+// flagged in `changed` (other rows keep their stored L bit for bit), if it
+// stays finite and increasing in T by at least min_slope at every pair that
+// touches a changed row; false otherwise.
+bool new_logenergy(const FeColumn &c, const std::vector<double> &e_new, const std::vector<char> &changed,
+                   double shift, double min_slope, std::vector<double> &L_new) {
+  L_new = c.L;
+  for (size_t j = 0; j < c.n; ++j) {
+    if (!changed[j]) continue;
+    const double v = e_new[j] + shift;
+    if (!(v > 0) || !std::isfinite(v)) return false;
+    L_new[j] = std::log10(v);
+  }
+  for (size_t j = 1; j < c.n; ++j)
+    if ((changed[j] || changed[j - 1]) && !(L_new[j] >= L_new[j - 1] + min_slope)) return false;
+  return true;
+}
+
+// The first-law bracket's theta for interval j of a column, and its
+// rounding noise (from r_j, r_{j+1}); ds must be > 0.
+double fe_theta(const FeColumn &c, size_t j, double &noise) {
+  const double ds = c.s[j + 1] - c.s[j], dm = c.m[j + 1] - c.m[j];
+  noise = 2 * (c.r[j] + c.r[j + 1]) / (dm * ds);
+  return ((c.e[j + 1] - c.e[j]) / ds - c.m[j]) / dm;
+}
+
+// `edited`, when non-null (sized nrho*nye, (irho, kYe) layout), gets bit 1
+// set for every column treatment 1 edits and bit 2 for every column
+// treatment 2 edits.
+void free_energy_stages(RawTable &table, const RepairOptions &opts, RepairResult::FreeEnergySummary &sum,
+                        std::vector<char> *edited = nullptr) {
+  std::vector<double> &S = table.field("entropy");
+  std::vector<double> &L = table.field("logenergy");
+  const double shift = table.energy_shift();
+  const size_t nT = table.ntemp();
+  sum.ran_monotone = opts.free_energy_monotone;
+  sum.ran_refit = opts.first_law_refit;
+  fe_counts(table, opts.m_B_g, sum.bracket_before, sum.rising_before);
+  if (nT < 2) {
+    sum.bracket_after = sum.bracket_before;
+    sum.rising_after = sum.rising_before;
+    return;
+  }
+  std::vector<double> m(nT);
+  for (size_t j = 0; j < nT; ++j) m[j] = MeV_to_erg / opts.m_B_g * table.temp(j);
+  const double min_slope = opts.min_slope_logenergy;
+
+  for (size_t k = 0; k < table.nye(); ++k)
+    for (size_t i = 0; i < table.nrho(); ++i) {
+      FeColumn c;
+      c.load(S, L, table, i, k, m, shift);
+
+      if (opts.free_energy_monotone) {
+        bool rises = false;
+        for (size_t j = 0; j + 1 < nT; ++j) rises = rises || c.phi[j + 1] > c.phi[j] + c.r2(j);
+        if (rises) {
+          std::vector<double> ph = pava_nonincreasing(c.phi, std::vector<double>(nT, 1.0));
+          // Strictly decreasing by a few rounding units, so that a pooled
+          // (equal) run cannot come back rising through log10/pow.
+          for (size_t j = 1; j < nT; ++j) ph[j] = std::min(ph[j], ph[j - 1] - 4 * c.r2(j - 1));
+          std::vector<double> e_new(nT), L_new;
+          std::vector<char> changed(nT);
+          for (size_t j = 0; j < nT; ++j) {
+            changed[j] = ph[j] != c.phi[j];
+            e_new[j] = ph[j] + c.m[j] * c.s[j];
+          }
+          // eps' = Phi' + m s must still increase with T: where s is small
+          // or negative (Phi then legitimately rises: dPhi/dm = -s), the
+          // projection cannot be written as an edit of logenergy alone.
+          if (new_logenergy(c, e_new, changed, shift, min_slope, L_new)) {
+            for (size_t j = 0; j < nT; ++j) L[table.index(i, j, k)] = L_new[j];
+            ++sum.columns_monotone;
+            if (edited != nullptr) (*edited)[i + table.nrho() * k] |= 1;
+            c.load(S, L, table, i, k, m, shift);
+          } else {
+            ++sum.columns_monotone_skipped;
+          }
+        }
+      }
+
+      if (opts.first_law_refit) {
+        // The column violates the bracket (beyond each interval's rounding
+        // noise) or Phi rises (beyond its rounding).
+        bool bad = false, negative = false;
+        for (size_t j = 0; j < nT; ++j) negative = negative || c.s[j] < 0;
+        for (size_t j = 0; j + 1 < nT && !bad; ++j) {
+          if (c.phi[j + 1] > c.phi[j] + c.r2(j)) bad = true;
+          if (!(c.s[j + 1] > c.s[j])) continue;
+          double noise;
+          const double th = fe_theta(c, j, noise);
+          if (noise < 0.5 && !(th >= -noise && th <= 1 + noise)) bad = true;
+        }
+        // A column with negative entropy is left alone in either form: the
+        // handoff's choice for that corner is to crop it or leave it, and
+        // either refit would change the sign of s there.
+        if (bad && negative) {
+          ++sum.columns_refit_skipped;
+        } else if (bad && opts.first_law_entropy_only) {
+          // Entropy only (RepairOptions::first_law_entropy_only): per interval
+          // outside the bracket beyond its noise, the entropy step that puts
+          // theta at the nearest point of [delta, 1 - delta] with the energy
+          // kept; s' summed down from the hottest row.
+          std::vector<double> s_new(c.s);
+          bool below = false;
+          for (size_t j = nT - 1; j-- > 0;) {
+            double ds = c.s[j + 1] - c.s[j];
+            const double de = c.e[j + 1] - c.e[j];
+            if (ds > 0 && de > 0) {
+              double noise;
+              const double th = fe_theta(c, j, noise);
+              if (noise < 0.25 && !(th >= -noise && th <= 1 + noise)) {
+                const double dm = c.m[j + 1] - c.m[j];
+                double delta = std::max(0.01, 2 * noise);
+                const double thc = std::min(std::max(th, delta), 1 - delta);
+                ds = de / (c.m[j] + thc * dm);
+                below = true;
+              }
+            }
+            s_new[j] = below ? s_new[j + 1] - ds : c.s[j];
+          }
+          bool ok = below;
+          for (size_t j = 0; j < nT && ok; ++j)
+            ok = s_new[j] >= 0 && (j == 0 || s_new[j] >= s_new[j - 1] + opts.min_slope_entropy);
+          if (ok) {
+            for (size_t j = 0; j < nT; ++j) S[table.index(i, j, k)] = s_new[j];
+            ++sum.columns_refit;
+            if (edited != nullptr) (*edited)[i + table.nrho() * k] |= 2;
+          } else {
+            // Also a bad column with no interval the rule acts on (noise in
+            // [0.25, 0.5), or only Phi rising): bad, but left alone.
+            ++sum.columns_refit_skipped;
+          }
+        } else if (bad) {
+          // Interval slopes g_j = dPhi/dm, made non-increasing (Phi concave
+          // in T) by weighted PAVA, then <= -margin and strictly decreasing
+          // by margin_j, a thousand rounding units of interval j: a node's
+          // entropy interval [-g_{j-1}, -g_j] is then wide enough that theta
+          // is not rounding noise.
+          std::vector<double> g(nT - 1), dm(nT - 1);
+          for (size_t j = 0; j + 1 < nT; ++j) {
+            dm[j] = c.m[j + 1] - c.m[j];
+            g[j] = (c.phi[j + 1] - c.phi[j]) / dm[j];
+          }
+          g = pava_nonincreasing(g, dm);
+          for (size_t j = 0; j + 1 < nT; ++j) {
+            const double margin = 1e3 * c.r2(j) / dm[j];
+            g[j] = std::min(g[j], -margin);
+            if (j > 0) g[j] = std::min(g[j], g[j - 1] - margin);
+          }
+          // Phi' = offset + cumulative sum of g dm, offset to the column's
+          // own Phi in the least-squares sense.
+          std::vector<double> cum(nT, 0.0);
+          for (size_t j = 1; j < nT; ++j) cum[j] = cum[j - 1] + g[j - 1] * dm[j - 1];
+          double off = 0;
+          for (size_t j = 0; j < nT; ++j) off += c.phi[j] - cum[j];
+          off /= static_cast<double>(nT);
+          // Each node's entropy moves the least amount into [-g_{j-1}, -g_j],
+          // kept a tenth of the interval's width inside it (at an end, of the
+          // neighbouring interval's; at the cold end also at most half way
+          // to zero, so that s stays positive); eps' = Phi' + m s'.
+          std::vector<double> s_new(nT), e_new(nT), L_new;
+          for (size_t j = 0; j < nT; ++j) {
+            double lo, hi;
+            if (j == 0) {
+              hi = -g[0];
+              lo = hi - (nT > 2 ? g[0] - g[1] : std::fabs(g[0]));
+            } else if (j + 1 == nT) {
+              lo = -g[j - 1];
+              hi = lo + (nT > 2 ? g[j - 2] - g[j - 1] : std::fabs(g[j - 1]));
+            } else {
+              lo = -g[j - 1];
+              hi = -g[j];
+            }
+            double w = 0.1 * (hi - lo);
+            if (j == 0) w = std::min(w, 0.5 * hi);
+            const double sl = j == 0 ? -INFINITY : lo + w;
+            const double sh = j + 1 == nT ? INFINITY : hi - w;
+            s_new[j] = std::min(std::max(c.s[j], sl), sh);
+            e_new[j] = off + cum[j] + c.m[j] * s_new[j];
+          }
+          // Both fields must stay increasing in T by their floors, and s >= 0.
+          const std::vector<char> all(nT, 1);
+          bool ok = new_logenergy(c, e_new, all, shift, min_slope, L_new);
+          for (size_t j = 0; j < nT && ok; ++j)
+            ok = s_new[j] >= 0 && (j == 0 || s_new[j] >= s_new[j - 1] + opts.min_slope_entropy);
+          if (ok) {
+            for (size_t j = 0; j < nT; ++j) {
+              L[table.index(i, j, k)] = L_new[j];
+              S[table.index(i, j, k)] = s_new[j];
+            }
+            ++sum.columns_refit;
+            if (edited != nullptr) (*edited)[i + table.nrho() * k] |= 2;
+          } else {
+            ++sum.columns_refit_skipped;
+          }
+        }
       }
     }
-  }
+  fe_counts(table, opts.m_B_g, sum.bracket_after, sum.rising_after);
+}
 
-  // The causal-cap stage's own precondition: the cap must be a physical sound
-  // speed strictly below the audit threshold, or its hysteresis (the whole
-  // mechanism that converges the refit ringing) is gone. Reported the same way
-  // an unknown field name is -- a caller error, not table noise.
-  if (options.causal_cap && (!(options.cs2_cap > 0.0) || !(options.cs2_cap < options.cs2_max))) {
-    throw std::invalid_argument("repair_table: causal_cap requires 0 < cs2_cap < cs2_max");
-  }
-  if (options.causal_cap &&
-      (!(options.causal_mono_slack >= 0.0) || !std::isfinite(options.causal_mono_slack))) {
-    throw std::invalid_argument("repair_table: causal_cap requires a finite causal_mono_slack >= 0");
-  }
-  if (options.seam_blend &&
-      (!(options.seam_tol > 0.0) || options.seam_fit_cells < 3 || options.seam_halfwidth < 1 ||
-       options.seam_halfwidth > options.seam_fit_cells)) {
-    throw std::invalid_argument("repair_table: seam_blend requires seam_tol > 0, "
-                                "seam_fit_cells >= 3 and 1 <= seam_halfwidth <= seam_fit_cells");
-  }
-  if (options.trim_t_hi_rows < 0) {
-    throw std::invalid_argument("repair_table: trim_t_hi_rows must be >= 0");
-  }
 
-  RepairResult result;
+// The per-field monotonicity stages and the causal cap (repair.hpp's
+// repair_table() doc comment, steps 0-10), in place: what repair_table()
+// runs between the seam blend and the free-energy stages, and what the
+// first-law stage's guard re-runs to check that a refit survives them.
+struct MonoCausalStats {
+  std::vector<std::vector<SplineSafeStats>> per_column_spline_by_field;
+  std::vector<ThreeDStats> stats3d_by_field;
+  RepairResult::CausalCapSummary causal_cap;
+};
 
-  // T-row trim (repair.hpp, RepairOptions::trim_t_hi_rows): drop the hottest
-  // rows the table has not already had dropped, before anything else looks
-  // at it, and record the running total in the table itself.
-  {
-    const double already_d =
-        table.has_attribute(kTHiRowsDroppedAttr) ? table.attribute(kTHiRowsDroppedAttr) : 0.0;
-    const size_t already = already_d > 0.0 ? static_cast<size_t>(already_d) : 0;
-    const size_t want = static_cast<size_t>(options.trim_t_hi_rows);
-    const size_t drop = want > already ? want - already : 0;
-    result.logtemp_max_before = table.logtemp().back();
-    if (drop > 0 && table.ntemp() >= drop + 4) {
-      table = crop_table(table, 0, table.nrho() - 1, 0, table.ntemp() - 1 - drop, 0, table.nye() - 1);
-      table.add_attribute(kTHiRowsDroppedAttr, static_cast<double>(already + drop));
-      result.t_hi_rows_dropped = drop;
-    }
-    result.logtemp_max_after = table.logtemp().back();
-  }
-
+void mono_causal_stages(RawTable &table, const RepairOptions &options, MonoCausalStats &st) {
   const size_t nrho = table.nrho();
   const size_t ntemp = table.ntemp();
   const size_t nye = table.nye();
   const size_t ncol = nrho * nye;
-
   const auto field_index = [&](const std::string &name) -> size_t {
     for (size_t fi = 0; fi < options.fields.size(); ++fi) {
       if (options.fields[fi] == name) {
@@ -1815,29 +2084,12 @@ RepairResult repair_table(RawTable &table, const RepairOptions &options) {
   };
   const bool both_fields = field_index("entropy") < options.fields.size() &&
                            field_index("logenergy") < options.fields.size();
-  const bool run_seam_blend = options.seam_blend && both_fields && table.has_field("logpress");
 
-  // Snapshots taken before ANY stage runs, so the final write-back below can
-  // diff against the true original regardless of how many stages/rounds
-  // touched a given index (repair.hpp's repair_table() doc comment, "Final
-  // write-back"). Held for every listed field at once because the seam-blend
-  // stage runs *before* all of them and the causal-cap stage *after*, and
-  // both can change a field outside its own per-field pass; "logpress" too
-  // when the seam-blend stage will run (it is the only stage that edits it).
-  std::vector<std::vector<double>> originals;
-  originals.reserve(options.fields.size());
-  for (const std::string &field : options.fields) {
-    originals.push_back(table.field(field));
-  }
-  std::vector<double> logpress_original;
-  if (run_seam_blend) {
-    logpress_original = table.field("logpress");
-    seam_blend_stage(table, options, result.seam_blend);
-  }
-
-  std::vector<std::vector<SplineSafeStats>> per_column_spline_by_field;
+  std::vector<std::vector<SplineSafeStats>> &per_column_spline_by_field = st.per_column_spline_by_field;
+  per_column_spline_by_field.clear();
   per_column_spline_by_field.reserve(options.fields.size());
-  std::vector<ThreeDStats> stats3d_by_field(options.fields.size());
+  std::vector<ThreeDStats> &stats3d_by_field = st.stats3d_by_field;
+  stats3d_by_field.assign(options.fields.size(), ThreeDStats());
 
   for (size_t fi = 0; fi < options.fields.size(); ++fi) {
     const std::string &field = options.fields[fi];
@@ -1897,7 +2149,396 @@ RepairResult repair_table(RawTable &table, const RepairOptions &options) {
       const size_t mono_s = stats3d_by_field[si].violations_remaining;
       const size_t mono_l = stats3d_by_field[li].violations_remaining;
       causal_cap_stage(table, table.field("entropy"), table.field("logenergy"), options,
-                       have_s ? &mono_s : nullptr, have_l ? &mono_l : nullptr, result.causal_cap);
+                       have_s ? &mono_s : nullptr, have_l ? &mono_l : nullptr, st.causal_cap);
+    }
+  }
+
+}
+
+// --- 2.0.0 first-law stage: the free-energy stages under a guard ------------
+//
+// The free-energy stages run after every other stage, so on their own they
+// would break the guarantees the earlier stages give: a second repair_table()
+// would find columns the refit left non-spline-safe or acausal and re-edit
+// them (no fixed point), and the refit's own edits could add (4,4,4)
+// fu-violations or c_s^2 problems the earlier stages never see. The guard
+// keeps a refit only where all of those stages would leave it alone:
+//
+//   round: from the current state X, run the free-energy stages (candidate
+//     columns). Then check, repeatedly: first the audited totals at (4,4,4)
+//     -- fu <= floor of either field (with the 3D stage on), c_s^2 >= cs2_max,
+//     and c_s^2 <= 0 or indeterminate (with the causal cap on) -- each must
+//     not exceed X's total, and where one does, the columns where it grew are
+//     problems; once the counts hold, mono_causal_stages() re-run on a copy,
+//     and every column it changes is a problem (columns it also changes in X
+//     itself are the stages' own, not the refit's: the 1.x stages are not a
+//     fixed point on every table, e.g. the dirty preset with the 3D stage).
+//     Revert to X the candidates nearest each problem (the smallest window of
+//     1, 2, 4, ... cells in rho and Ye holding any; the starting window
+//     doubles every four checks), until no problem is left (accept the rest)
+//     or kGuardChecks checks have not settled it (accept nothing).
+//   Rounds repeat from the new state until one accepts nothing; a round's
+//   baseline is its own start, X.
+//
+// The last round ran on exactly the state returned, with every column that
+// still violates as a candidate, and accepted nothing; a second
+// repair_table() repeats that same computation (its earlier stages leave
+// the state alone, which the guard checked) and so changes nothing: the
+// one-run fixed point (as far as the 1.x stages are one on the table). No
+// accepted state has a larger audited total than the one before it, so the
+// result has none larger than the earlier stages' output. If kGuardRounds
+// rounds all accept something, FreeEnergySummary::guard_converged is false
+// and the fixed point is not guaranteed (not seen on any table measured).
+constexpr int kGuardRounds = 6;
+constexpr int kGuardChecks = 24;
+constexpr int kGuardWindow = 1;
+
+struct GuardCounts {
+  std::vector<unsigned> mono_s, mono_l, cs2_viol, cs2_bad;
+};
+
+GuardCounts guard_counts(const RawTable &t, const RepairOptions &options) {
+  const int nrho = static_cast<int>(t.nrho()), ntemp = static_cast<int>(t.ntemp()),
+            nye = static_cast<int>(t.nye());
+  const size_t ncol = t.nrho() * t.nye();
+  GuardCounts g;
+  if (nrho < 4 || ntemp < 4 || nye < 4) return g;
+  std::vector<char> scratch(t.field("entropy").size(), 0);
+  if (options.spline_safe_3d) {
+    g.mono_s.assign(ncol, 0);
+    g.mono_l.assign(ncol, 0);
+    audit3d_and_mark(nrho, ntemp, nye, t.field("entropy"), 4, 4, options.spline_slope_floor, 0, scratch,
+                     &g.mono_s);
+    audit3d_and_mark(nrho, ntemp, nye, t.field("logenergy"), 4, 4, options.spline_slope_floor, 0, scratch,
+                     &g.mono_l);
+  }
+  if (options.causal_cap && t.has_attribute("energy_shift") && std::isfinite(t.energy_shift())) {
+    const double x0 = t.logrho().front(), hx = (t.logrho().back() - x0) / (nrho - 1);
+    const double u0 = t.logtemp().front(), hu = (t.logtemp().back() - u0) / (ntemp - 1);
+    const double y0 = t.ye().front(), hy = (t.ye().back() - y0) / (nye - 1);
+    const Bspline3 sfit = fit_bspline_3d(nrho, ntemp, nye, x0, hx, u0, hu, y0, hy, t.field("entropy"));
+    const Bspline3 lfit = fit_bspline_3d(nrho, ntemp, nye, x0, hx, u0, hu, y0, hy, t.field("logenergy"));
+    g.cs2_viol.assign(ncol, 0);
+    g.cs2_bad.assign(ncol, 0);
+    causal_audit(sfit.view(), lfit.view(), nrho, ntemp, nye, t.energy_shift(), 4, 4, options.cs2_max,
+                 options.cs2_cap, nullptr, &g.cs2_viol, &g.cs2_bad);
+  }
+  return g;
+}
+
+// A copy of `t` with only its axes, attributes and `fields`: everything the
+// stages read.
+RawTable slim_copy(const RawTable &t, const std::vector<std::string> &fields) {
+  RawTable s;
+  s.set_axes(t.logrho(), t.logtemp(), t.ye());
+  for (const std::string &f : fields) s.add_field(f, t.field(f));
+  for (const std::string &a : t.attribute_names()) s.add_attribute(a, t.attribute(a));
+  return s;
+}
+
+void first_law_stage(RawTable &table, const RepairOptions &options, RepairResult::FreeEnergySummary &sum) {
+  const size_t nrho = table.nrho(), ntemp = table.ntemp(), nye = table.nye(), ncol = nrho * nye;
+  std::vector<std::string> fields = options.fields;
+  sum.ran_monotone = options.free_energy_monotone;
+  sum.ran_refit = options.first_law_refit;
+  fe_counts(table, options.m_B_g, sum.bracket_before, sum.rising_before);
+
+  // Copy column (i, k) of every field in `fields` from `from` to `to`.
+  auto copy_column = [&](const RawTable &from, RawTable &to, size_t i, size_t k) {
+    for (const std::string &f : fields) {
+      const std::vector<double> &a = from.field(f);
+      std::vector<double> &b = to.field(f);
+      for (size_t j = 0; j < ntemp; ++j) b[table.index(i, j, k)] = a[table.index(i, j, k)];
+    }
+  };
+
+  RawTable X = slim_copy(table, fields);
+  RepairResult::FreeEnergySummary last;
+  GuardCounts first_base;
+  bool converged = false;
+  // Columns accepted in any round, so that a column kept in two rounds counts
+  // once in columns_monotone / columns_refit ("columns edited").
+  std::vector<char> ever(ncol, 0);
+  for (int round = 0; round < kGuardRounds; ++round) {
+    ++sum.guard_rounds;
+    const GuardCounts base = guard_counts(X, options);
+    if (round == 0) first_base = base;
+    RawTable Y = X;
+    RepairResult::FreeEnergySummary rs;
+    std::vector<char> edited(ncol, 0);
+    free_energy_stages(Y, options, rs, &edited);
+    last = rs;
+    std::vector<char> accepted = edited;
+    size_t n_acc = 0;
+    for (char e : accepted) n_acc += e != 0;
+    bool clean = n_acc == 0;
+    std::vector<char> inherent;
+    for (int check = 0; check < kGuardChecks && !clean && n_acc > 0; ++check) {
+      ++sum.guard_checks;
+      std::vector<char> problem(ncol, 0);
+      bool any = false;
+      // First the audited counts (cheap): a count is worse when its total
+      // grew, and its problems are then the columns where it grew.
+      const GuardCounts now = guard_counts(Y, options);
+      auto worse = [&](const std::vector<unsigned> &x, const std::vector<unsigned> &b0) {
+        size_t tx = 0, tb = 0;
+        for (size_t c = 0; c < x.size() && c < b0.size(); ++c) {
+          tx += x[c];
+          tb += b0[c];
+        }
+        if (tx <= tb) return;
+        for (size_t c = 0; c < x.size() && c < b0.size(); ++c)
+          if (x[c] > b0[c]) {
+            problem[c] = 1;
+            any = true;
+          }
+      };
+      worse(now.mono_s, base.mono_s);
+      worse(now.mono_l, base.mono_l);
+      worse(now.cs2_viol, base.cs2_viol);
+      worse(now.cs2_bad, base.cs2_bad);
+      // Then, once the counts hold, the earlier stages themselves: every
+      // column they would change is a problem.
+      if (!any) {
+        ++sum.guard_stage_runs;
+        RawTable Z = Y;
+        MonoCausalStats st;
+        mono_causal_stages(Z, options, st);
+        std::vector<char> changed(ncol, 0);
+        bool any_changed = false;
+        for (const std::string &f : fields) {
+          const std::vector<double> &a = Y.field(f), &b = Z.field(f);
+          for (size_t n = 0; n < a.size(); ++n)
+            if (a[n] != b[n]) {
+              changed[n % nrho + nrho * (n / (nrho * ntemp))] = 1;
+              any_changed = true;
+            }
+        }
+        // Columns the earlier stages change in X itself (they are not a
+        // fixed point of their own on every table: the dirty preset's
+        // entropy wiggle with the 3D stage on) are theirs, not the refit's.
+        // Measured once per round, and only when needed.
+        if (any_changed && inherent.empty()) {
+          ++sum.guard_stage_runs;
+          inherent.assign(ncol, 0);
+          RawTable Zx = X;
+          MonoCausalStats stx;
+          mono_causal_stages(Zx, options, stx);
+          for (const std::string &f : fields) {
+            const std::vector<double> &a = X.field(f), &b = Zx.field(f);
+            for (size_t n = 0; n < a.size(); ++n)
+              if (a[n] != b[n]) inherent[n % nrho + nrho * (n / (nrho * ntemp))] = 1;
+          }
+        }
+        for (size_t c = 0; c < ncol; ++c)
+          if (changed[c] && !inherent[c]) {
+            problem[c] = 1;
+            any = true;
+          }
+      }
+      if (!any) {
+        clean = true;
+        break;
+      }
+      // Blame: for each problem column, the candidates within the smallest
+      // window (1, 2, 4, ... cells in rho and Ye) that holds any; the first
+      // window doubles every four checks, so that a long tail of small
+      // problems still settles within kGuardChecks.
+      std::vector<char> blamed(ncol, 0);
+      const int nr = static_cast<int>(nrho), ny = static_cast<int>(nye);
+      for (int k = 0; k < ny; ++k)
+        for (int i = 0; i < nr; ++i) {
+          if (!problem[static_cast<size_t>(i + nr * k)]) continue;
+          for (int W = kGuardWindow << std::min(check / 4, 4); W < 2 * std::max(nr, ny); W *= 2) {
+            bool found = false;
+            for (int kk = std::max(k - W, 0); kk <= std::min(k + W, ny - 1); ++kk)
+              for (int ii = std::max(i - W, 0); ii <= std::min(i + W, nr - 1); ++ii) {
+                const size_t c = static_cast<size_t>(ii + nr * kk);
+                if (accepted[c]) {
+                  found = true;
+                  blamed[c] = 1;
+                }
+              }
+            if (found) break;
+          }
+        }
+      for (size_t c = 0; c < ncol; ++c)
+        if (blamed[c]) {
+          copy_column(X, Y, c % nrho, c / nrho);
+          accepted[c] = 0;
+          --n_acc;
+        }
+    }
+    if (!clean) {
+      for (size_t c = 0; c < ncol; ++c)
+        if (accepted[c]) {
+          copy_column(X, Y, c % nrho, c / nrho);
+          accepted[c] = 0;
+        }
+      n_acc = 0;
+    }
+    size_t ed_mono = 0, ed_refit = 0;
+    for (size_t c = 0; c < ncol; ++c) {
+      ed_mono += (edited[c] & 1) != 0;
+      ed_refit += (edited[c] & 2) != 0;
+    }
+    if (n_acc == 0) {
+      // This round's candidates are what the guard turns down for good.
+      sum.columns_monotone_rejected = ed_mono;
+      sum.columns_refit_rejected = ed_refit;
+      converged = true;
+      break;
+    }
+    for (size_t c = 0; c < ncol; ++c) ever[c] |= accepted[c];
+    X = std::move(Y);
+  }
+  for (size_t c = 0; c < ncol; ++c) {
+    sum.columns_monotone += (ever[c] & 1) != 0;
+    sum.columns_refit += (ever[c] & 2) != 0;
+  }
+  sum.guard_converged = converged;
+  // Skips by the stages' own rules, as counted on the state returned (the
+  // last round's input) when the guard converged.
+  sum.columns_monotone_skipped = last.columns_monotone_skipped;
+  sum.columns_refit_skipped = last.columns_refit_skipped;
+  for (const std::string &f : fields) table.field(f) = X.field(f);
+  fe_counts(table, options.m_B_g, sum.bracket_after, sum.rising_after);
+  // The audited totals before (the earlier stages' output) and after.
+  auto total = [](const std::vector<unsigned> &x) {
+    size_t n = 0;
+    for (unsigned v : x) n += v;
+    return n;
+  };
+  const GuardCounts after = guard_counts(X, options);
+  sum.mono_entropy_before = total(first_base.mono_s);
+  sum.mono_logenergy_before = total(first_base.mono_l);
+  sum.cs2_violations_before = total(first_base.cs2_viol);
+  sum.cs2_bad_before = total(first_base.cs2_bad);
+  sum.mono_entropy_after = total(after.mono_s);
+  sum.mono_logenergy_after = total(after.mono_l);
+  sum.cs2_violations_after = total(after.cs2_viol);
+  sum.cs2_bad_after = total(after.cs2_bad);
+}
+
+} // namespace
+
+RepairResult repair_table(RawTable &table, const RepairOptions &options) {
+  // Validate every listed field before touching any of them, so a throw
+  // leaves `table` completely untouched (CODE.md: structural problems mean
+  // a broken file and must not be partially "fixed" on the way to being
+  // reported).
+  for (const std::string &field : options.fields) {
+    if (!table.has_field(field)) {
+      throw std::runtime_error("repair_table: table has no field '" + field + "'");
+    }
+    min_slope_for(field, options); // throws std::invalid_argument if unknown
+    for (double v : table.field(field)) {
+      if (!std::isfinite(v)) {
+        throw std::runtime_error("repair_table: field '" + field + "' has a non-finite value");
+      }
+    }
+  }
+
+  // The causal-cap stage's own precondition: the cap must be a physical sound
+  // speed strictly below the audit threshold, or its hysteresis (the whole
+  // mechanism that converges the refit ringing) is gone. Reported the same way
+  // an unknown field name is -- a caller error, not table noise.
+  if (options.causal_cap && (!(options.cs2_cap > 0.0) || !(options.cs2_cap < options.cs2_max))) {
+    throw std::invalid_argument("repair_table: causal_cap requires 0 < cs2_cap < cs2_max");
+  }
+  if (options.causal_cap &&
+      (!(options.causal_mono_slack >= 0.0) || !std::isfinite(options.causal_mono_slack))) {
+    throw std::invalid_argument("repair_table: causal_cap requires a finite causal_mono_slack >= 0");
+  }
+  if (options.seam_blend &&
+      (!(options.seam_tol > 0.0) || options.seam_fit_cells < 3 || options.seam_halfwidth < 1 ||
+       options.seam_halfwidth > options.seam_fit_cells)) {
+    throw std::invalid_argument("repair_table: seam_blend requires seam_tol > 0, "
+                                "seam_fit_cells >= 3 and 1 <= seam_halfwidth <= seam_fit_cells");
+  }
+  if (options.trim_t_hi_rows < 0) {
+    throw std::invalid_argument("repair_table: trim_t_hi_rows must be >= 0");
+  }
+  if ((options.first_law_refit || options.free_energy_monotone) &&
+      !(std::isfinite(options.m_B_g) && options.m_B_g > 0.0)) {
+    throw std::invalid_argument("repair_table: the free-energy stages need a finite m_B_g > 0");
+  }
+
+  RepairResult result;
+
+  // T-row trim (repair.hpp, RepairOptions::trim_t_hi_rows): drop the hottest
+  // rows the table has not already had dropped, before anything else looks
+  // at it, and record the running total in the table itself.
+  {
+    const double already_d =
+        table.has_attribute(kTHiRowsDroppedAttr) ? table.attribute(kTHiRowsDroppedAttr) : 0.0;
+    const size_t already = already_d > 0.0 ? static_cast<size_t>(already_d) : 0;
+    const size_t want = static_cast<size_t>(options.trim_t_hi_rows);
+    const size_t drop = want > already ? want - already : 0;
+    result.logtemp_max_before = table.logtemp().back();
+    if (drop > 0 && table.ntemp() >= drop + 4) {
+      table = crop_table(table, 0, table.nrho() - 1, 0, table.ntemp() - 1 - drop, 0, table.nye() - 1);
+      table.add_attribute(kTHiRowsDroppedAttr, static_cast<double>(already + drop));
+      result.t_hi_rows_dropped = drop;
+    }
+    result.logtemp_max_after = table.logtemp().back();
+  }
+
+  const size_t nrho = table.nrho();
+  const size_t ntemp = table.ntemp();
+  const size_t nye = table.nye();
+  const size_t ncol = nrho * nye;
+
+  const auto field_index = [&](const std::string &name) -> size_t {
+    for (size_t fi = 0; fi < options.fields.size(); ++fi) {
+      if (options.fields[fi] == name) {
+        return fi;
+      }
+    }
+    return options.fields.size();
+  };
+  const bool both_fields = field_index("entropy") < options.fields.size() &&
+                           field_index("logenergy") < options.fields.size();
+  const bool run_seam_blend = options.seam_blend && both_fields && table.has_field("logpress");
+
+  // Snapshots taken before ANY stage runs, so the final write-back below can
+  // diff against the true original regardless of how many stages/rounds
+  // touched a given index (repair.hpp's repair_table() doc comment, "Final
+  // write-back"). Held for every listed field at once because the seam-blend
+  // stage runs *before* all of them and the causal-cap stage *after*, and
+  // both can change a field outside its own per-field pass; "logpress" too
+  // when the seam-blend stage will run (it is the only stage that edits it).
+  std::vector<std::vector<double>> originals;
+  originals.reserve(options.fields.size());
+  for (const std::string &field : options.fields) {
+    originals.push_back(table.field(field));
+  }
+  std::vector<double> logpress_original;
+  if (run_seam_blend) {
+    logpress_original = table.field("logpress");
+    seam_blend_stage(table, options, result.seam_blend);
+  }
+
+  // The monotonicity stages and the causal cap (steps 0-10).
+  MonoCausalStats stages;
+  mono_causal_stages(table, options, stages);
+  std::vector<std::vector<SplineSafeStats>> &per_column_spline_by_field = stages.per_column_spline_by_field;
+  std::vector<ThreeDStats> &stats3d_by_field = stages.stats3d_by_field;
+  result.causal_cap = stages.causal_cap;
+
+  // 2.0.0: the free-energy consistency stages, last, under the guard that
+  // keeps every guarantee of the stages above (first_law_stage()).
+  if ((options.free_energy_monotone || options.first_law_refit) && both_fields &&
+      table.has_attribute("energy_shift")) {
+    first_law_stage(table, options, result.free_energy);
+    // The fields' (4,4,4) counts as left in the table (the guard never lets
+    // them grow, and an accepted refit can lower them).
+    if (options.spline_safe_3d && (result.free_energy.columns_refit + result.free_energy.columns_monotone) > 0) {
+      const size_t si = field_index("entropy"), li = field_index("logenergy");
+      if (!stats3d_by_field[si].violation_history.empty())
+        stats3d_by_field[si].violations_remaining = result.free_energy.mono_entropy_after;
+      if (!stats3d_by_field[li].violation_history.empty())
+        stats3d_by_field[li].violations_remaining = result.free_energy.mono_logenergy_after;
     }
   }
 
@@ -2029,6 +2670,23 @@ void RepairResult::print(std::ostream &os) const {
     os << "    spline-safe-3d: rounds_used=" << s.rounds3d_used
        << " points_diffused=" << s.points_diffused_3d
        << " violations_remaining=" << s.violations3d_remaining << "\n";
+  }
+
+  const FreeEnergySummary &f = free_energy;
+  if (f.ran_monotone || f.ran_refit) {
+    os << "  free-energy stages:" << (f.ran_monotone ? " monotone" : "") << (f.ran_refit ? " first-law-refit" : "")
+       << " columns_monotone=" << f.columns_monotone << " (skipped " << f.columns_monotone_skipped
+       << ") columns_refit=" << f.columns_refit << " (skipped " << f.columns_refit_skipped << ")"
+       << " first_law_bracket " << f.bracket_before << " -> " << f.bracket_after << " free_energy_rising "
+       << f.rising_before << " -> " << f.rising_after << "\n";
+    os << "    first-law guard: rejected monotone=" << f.columns_monotone_rejected
+       << " refit=" << f.columns_refit_rejected << " rounds=" << f.guard_rounds << " checks=" << f.guard_checks
+       << " stage_reruns=" << f.guard_stage_runs
+       << (f.guard_converged ? " converged" : " NOT CONVERGED") << "\n";
+    os << "    first-law guard totals (4,4,4) before -> after: entropy " << f.mono_entropy_before << " -> "
+       << f.mono_entropy_after << " logenergy " << f.mono_logenergy_before << " -> " << f.mono_logenergy_after
+       << " cs2_violations " << f.cs2_violations_before << " -> " << f.cs2_violations_after
+       << " cs2_nonpositive_or_indeterminate " << f.cs2_bad_before << " -> " << f.cs2_bad_after << "\n";
   }
 
   const CausalCapSummary &c = causal_cap;

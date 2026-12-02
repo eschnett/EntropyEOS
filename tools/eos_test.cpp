@@ -4,7 +4,7 @@
 // con2prim-entropy-rapidity.md S12 deliverable 2, which since M3e also
 // carries the invalid-state policy section of that document's S11 --
 // automatically, through check_con2prim(); the only new knobs here are
-// --rho-atm and --w-cap). One binary that accreted all these stages as their
+// --rho-min and --w-cap). One binary that accreted all these stages as their
 // milestones landed.
 //
 // A thin main() over entropy_eos: loads a table (from a stellarcollapse
@@ -32,7 +32,12 @@
 //            [--write-synthetic PATH] [--csv PREFIX] [--worst N]
 //            [--no-repair] [--m-B GRAMS] [--trim-t-hi N]
 //            [--states N] [--wmax X] [--sigma-max X] [--rt-tol X]
-//            [--rho-atm X] [--w-cap X]
+//            [--rho-min X] [--w-cap X] [--representation R]
+//   eos_test --level accuracy (FILE.h5 | --synthetic | --synthetic-seeded |
+//                               --synthetic-dirty)
+//            [--no-repair] [--m-B GRAMS] [--trim-t-hi N] [--points N]
+//
+// (--level adapter takes --representation R too.)
 //
 // Exit codes ("table"): 2 = fatal structural problem; 1 = "entropy_negative",
 // "entropy_nonmonotone_T", "logenergy_nonmonotone_T", or any
@@ -56,9 +61,13 @@
 // section found a false positive / a non-verbatim no-touch path / an invalid
 // output / a failing broken-state battery case); 0 = otherwise clean; 64 =
 // usage error.
+//
+// Exit codes ("accuracy"): diagnostic only; 2 = a build failed, 0 = otherwise;
+// 64 = usage error.
 
 #include "entropy_eos/entropy_eos.hpp"
 #include "entropy_eos/core/state_policy.hpp"
+#include "entropy_eos/host/accuracy_audit.hpp"
 #include "entropy_eos/host/adapter_audit.hpp"
 #include "entropy_eos/host/con2prim_audit.hpp"
 
@@ -67,6 +76,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -83,6 +93,7 @@ void print_usage(std::ostream &os) {
         "  eos_test [--level table|adapter|con2prim] --synthetic [options]\n"
         "  eos_test [--level table|adapter|con2prim] --synthetic-seeded [options]\n"
         "  eos_test [--level table|adapter|con2prim] --synthetic-dirty [options]\n"
+        "  eos_test --level accuracy (FILE.h5 | --synthetic...) [options]\n"
         "  eos_test --version\n"
         "\n"
         "Runs check_table() (\"--level table\", CODE.md \"Test harness\"),\n"
@@ -110,8 +121,9 @@ void print_usage(std::ostream &os) {
         "                       LS220/SRO/DD2/SFHo tables\n"
         "\n"
         "options:\n"
-        "  --level LEVEL        check level: \"table\" (default), \"adapter\", or\n"
-        "                       \"con2prim\"\n"
+        "  --level LEVEL        check level: \"table\" (default), \"adapter\",\n"
+        "                       \"con2prim\", or \"accuracy\" (2.0.0: the\n"
+        "                       half-resolution protocol of both views)\n"
         "  --write-synthetic PATH  write the generated synthetic table to PATH (only\n"
         "                          valid together with --synthetic,\n"
         "                          --synthetic-seeded, or --synthetic-dirty)\n"
@@ -132,17 +144,18 @@ void print_usage(std::ostream &os) {
         "  --tol X              CheckOptions::tol_consistency override (--level table\n"
         "                       only)\n"
         "  --m-B GRAMS          the table's baryon-mass convention: CheckOptions::m_B_g\n"
-        "                       (--level table) or BuildOptions::m_B_table_g (--level\n"
-        "                       adapter/con2prim). Default is the amu; SRO tables\n"
+        "                       (--level table) or BuildOptions::m_B_table_g and the\n"
+        "                       in-memory repair's RepairOptions::m_B_g (--level\n"
+        "                       adapter/con2prim/accuracy). Default is the amu; SRO tables\n"
         "                       empirically use the neutron mass 1.67492749804e-24 g\n"
         "                       (see CODE.md)\n"
-        "  --trim-t-hi N        --level adapter/con2prim only: how many of the\n"
+        "  --trim-t-hi N        --level adapter/con2prim/accuracy only: how many of the\n"
         "                       hottest T rows to drop -- by the in-memory repair\n"
         "                       (RepairOptions::trim_t_hi_rows, default 1), or,\n"
         "                       with --no-repair, by the build\n"
         "                       (BuildOptions::trim_t_hi_rows, default 0); 0 =\n"
         "                       the full table, as before 1.2.0\n"
-        "  --no-repair          --level adapter/con2prim only: skip the default\n"
+        "  --no-repair          --level adapter/con2prim/accuracy only: skip the default\n"
         "                       in-memory repair_table() pass and build directly\n"
         "                       from the loaded table\n"
         "  --node-stride N      --level adapter only: AdapterCheckOptions::node_stride\n"
@@ -164,24 +177,28 @@ void print_usage(std::ostream &os) {
         "                       Con2PrimCheckOptions::tol_roundtrip override\n"
         "                       (conservative-space round-trip threshold entering\n"
         "                       \"c2p_roundtrip\"; default 1e-8)\n"
-        "  --rho-atm X          --level con2prim only: the M3e policy section's\n"
-        "                       atmosphere density, in adapter units (kappa-rescaled\n"
-        "                       g/cc). The PRODUCTION default this tool reports before\n"
-        "                       the audit is default_policy(view, 10^x_lo * 10), i.e.\n"
-        "                       ten times the table's own density floor; the AUDIT\n"
-        "                       lowers whatever it is given to half the smallest D of\n"
-        "                       its own sampled set, because an atmosphere threshold\n"
-        "                       sitting inside the sampled range would make the\n"
-        "                       false-positive measurement vacuous (see\n"
-        "                       Con2PrimCheckOptions::policy_rho_atm). The value\n"
+        "  --rho-min X          --level con2prim only: the policy section's density\n"
+        "                       floor (ProjectionOptions::rho_min), in adapter units\n"
+        "                       (kappa-rescaled g/cc). The PRODUCTION default this tool\n"
+        "                       reports before the audit is default_projection(view,\n"
+        "                       10^x_lo * 10), i.e. ten times the table's own density\n"
+        "                       floor; the AUDIT lowers whatever it is given to half the\n"
+        "                       smallest D of its own sampled set, because a threshold\n"
+        "                       inside the sampled range would make the false-positive\n"
+        "                       measurement vacuous (see\n"
+        "                       Con2PrimCheckOptions::policy_rho_min). The value\n"
         "                       actually used is printed in the report.\n"
-        "  --w-cap X            --level con2prim only: the M3e policy section's rapidity\n"
+        "  --w-cap X            --level con2prim only: the policy section's rapidity\n"
         "                       cap. Production default: acosh(100) (W <= 100), which\n"
         "                       must stay below the solver's w_max = 12. The audit\n"
         "                       raises whatever it is given to max(that, --wmax + 0.5)\n"
-        "                       for the same reason (and because\n"
-        "                       PolicyOptions::D_max/tau_max are derived FROM w_cap);\n"
-        "                       the value used is printed in the report.\n"
+        "                       for the same reason; the value used is printed in the\n"
+        "                       report.\n"
+        "  --representation R   --level adapter/con2prim only: \"two-field\" (default;\n"
+        "                       build_entropy_eos()) or \"free-energy\" (2.0.0,\n"
+        "                       build_free_energy_eos(): one fitted free-energy field)\n"
+        "  --points N           --level accuracy only: AccuracyOptions::n_points\n"
+        "                       (default 20000)\n"
         "  -h, --help           print this message\n"
         "\n"
         "exit codes (--level table):\n"
@@ -220,11 +237,20 @@ void print_usage(std::ostream &os) {
         "  2   build_entropy_eos() failed (see stderr), or report.status is fatal\n"
         "      (a non-finite recovered primitive/EOSPoint turned up somewhere in\n"
         "      the audit)\n"
+        "  64  usage error\n"
+        "\n"
+        "exit codes (--level accuracy, diagnostic only):\n"
+        "  0   the protocol ran (its numbers are in the printed report)\n"
+        "  2   a build failed (see stderr)\n"
         "  64  usage error\n";
 }
 
 struct ParsedArgs {
   std::string level = "table";
+  std::string representation = "two-field";
+  bool have_representation = false;
+  bool have_points = false;
+  long long points = 0;
   bool synthetic = false;
   bool synthetic_seeded = false;
   bool synthetic_dirty = false;
@@ -254,8 +280,8 @@ struct ParsedArgs {
   double sigma_max = 0.0;
   bool have_rt_tol = false;
   double rt_tol = 0.0;
-  bool have_rho_atm = false;
-  double rho_atm = 0.0;
+  bool have_rho_min = false;
+  double rho_min = 0.0;
   bool have_w_cap = false;
   double w_cap = 0.0;
   std::vector<std::string> positionals;
@@ -281,6 +307,36 @@ bool parse_args(const std::vector<std::string> &args, ParsedArgs &out) {
         return false;
       }
       out.level = args[++i];
+    } else if (a == "--representation") {
+      if (i + 1 >= args.size()) {
+        std::cerr << "eos_test: option '--representation' requires a value\n\n";
+        print_usage(std::cerr);
+        return false;
+      }
+      out.representation = args[++i];
+      out.have_representation = true;
+      if (out.representation != "two-field" && out.representation != "free-energy") {
+        std::cerr << "eos_test: --representation must be two-field or free-energy\n\n";
+        print_usage(std::cerr);
+        return false;
+      }
+    } else if (a == "--points") {
+      if (i + 1 >= args.size()) {
+        std::cerr << "eos_test: option '--points' requires a value\n\n";
+        print_usage(std::cerr);
+        return false;
+      }
+      try {
+        out.points = std::stoll(args[++i]);
+      } catch (const std::exception &) {
+        out.points = 0;
+      }
+      if (out.points < 2) {
+        std::cerr << "eos_test: --points must be an integer >= 2\n\n";
+        print_usage(std::cerr);
+        return false;
+      }
+      out.have_points = true;
     } else if (a == "--write-synthetic") {
       if (i + 1 >= args.size()) {
         std::cerr << "eos_test: option '--write-synthetic' requires a value\n\n";
@@ -464,25 +520,25 @@ bool parse_args(const std::vector<std::string> &args, ParsedArgs &out) {
         return false;
       }
       out.have_rt_tol = true;
-    } else if (a == "--rho-atm") {
+    } else if (a == "--rho-min") {
       if (i + 1 >= args.size()) {
-        std::cerr << "eos_test: option '--rho-atm' requires a value\n\n";
+        std::cerr << "eos_test: option '--rho-min' requires a value\n\n";
         print_usage(std::cerr);
         return false;
       }
       try {
-        out.rho_atm = std::stod(args[++i]);
+        out.rho_min = std::stod(args[++i]);
       } catch (const std::exception &) {
-        std::cerr << "eos_test: invalid number for --rho-atm: '" << args[i] << "'\n\n";
+        std::cerr << "eos_test: invalid number for --rho-min: '" << args[i] << "'\n\n";
         print_usage(std::cerr);
         return false;
       }
-      if (!(out.rho_atm > 0.0)) {
-        std::cerr << "eos_test: --rho-atm must be > 0\n\n";
+      if (!(out.rho_min > 0.0)) {
+        std::cerr << "eos_test: --rho-min must be > 0\n\n";
         print_usage(std::cerr);
         return false;
       }
-      out.have_rho_atm = true;
+      out.have_rho_min = true;
     } else if (a == "--w-cap") {
       if (i + 1 >= args.size()) {
         std::cerr << "eos_test: option '--w-cap' requires a value\n\n";
@@ -540,22 +596,35 @@ bool parse_args(const std::vector<std::string> &args, ParsedArgs &out) {
     return false;
   }
 
-  if (out.have_trim_t_hi && out.level != "adapter" && out.level != "con2prim") {
-    std::cerr << "eos_test: --trim-t-hi is only valid with --level adapter or --level con2prim\n\n";
+  if (out.have_trim_t_hi && out.level != "adapter" && out.level != "con2prim" && out.level != "accuracy") {
+    std::cerr << "eos_test: --trim-t-hi is only valid with --level adapter, con2prim or accuracy\n\n";
     print_usage(std::cerr);
     return false;
   }
 
-  if (out.no_repair && out.level != "adapter" && out.level != "con2prim") {
-    std::cerr << "eos_test: --no-repair is only valid with --level adapter or --level con2prim\n\n";
+  if (out.no_repair && out.level != "adapter" && out.level != "con2prim" && out.level != "accuracy") {
+    std::cerr << "eos_test: --no-repair is only valid with --level adapter, con2prim or accuracy\n\n";
+    print_usage(std::cerr);
+    return false;
+  }
+
+  // --level accuracy always builds both views, so --representation selects nothing there.
+  if (out.have_representation && out.level != "adapter" && out.level != "con2prim") {
+    std::cerr << "eos_test: --representation is only valid with --level adapter or --level con2prim\n\n";
+    print_usage(std::cerr);
+    return false;
+  }
+
+  if (out.have_points && out.level != "accuracy") {
+    std::cerr << "eos_test: --points is only valid with --level accuracy\n\n";
     print_usage(std::cerr);
     return false;
   }
 
   if ((out.have_states || out.have_wmax || out.have_sigma_max || out.have_rt_tol ||
-       out.have_rho_atm || out.have_w_cap) &&
+       out.have_rho_min || out.have_w_cap) &&
       out.level != "con2prim") {
-    std::cerr << "eos_test: --states/--wmax/--sigma-max/--rt-tol/--rho-atm/--w-cap are only valid "
+    std::cerr << "eos_test: --states/--wmax/--sigma-max/--rt-tol/--rho-min/--w-cap are only valid "
                  "with --level con2prim\n\n";
     print_usage(std::cerr);
     return false;
@@ -597,7 +666,8 @@ eeos::RawTable load_table(const ParsedArgs &pa) {
     eeos::SyntheticOptions sopts = eeos::dirty_synthetic_options();
     std::cout << "eos_test --synthetic-dirty: dirty_synthetic_options() (" << sopts.flatten.size()
               << " flatten, " << sopts.wiggle.size() << " wiggle, " << sopts.offset.size()
-              << " offset, " << sopts.stiffen.size() << " stiffen, " << sopts.seam.size()
+              << " offset, " << sopts.low_entropy.size() << " low-entropy, " << sopts.stiffen.size()
+              << " stiffen, " << sopts.seam.size()
               << " seam, " << sopts.setvalue.size() << " setvalue defect(s), aux fields "
               << (sopts.with_aux_fields ? "on" : "off") << "):\n";
     for (const eeos::FlattenDefect &d : sopts.flatten) {
@@ -613,6 +683,10 @@ eeos::RawTable load_table(const ParsedArgs &pa) {
       std::cout << "  offset " << d.field << " irho=[" << d.irho0 << "," << d.irho1 << "] kYe=["
                  << d.kYe0 << "," << d.kYe1 << "] jT=[" << d.jT0 << "," << d.jT1
                  << "] offset=" << d.offset << "\n";
+    }
+    for (const eeos::LowEntropyDefect &d : sopts.low_entropy) {
+      std::cout << "  low-entropy entropy irho=[" << d.irho0 << "," << d.irho1 << "] kYe=[" << d.kYe0 << ","
+                << d.kYe1 << "] jT=[" << d.jT0 << "," << d.jT1 << "] scale=" << d.scale << "\n";
     }
     for (const eeos::StiffenDefect &d : sopts.stiffen) {
       std::cout << "  stiffen " << d.field << " rho_c=" << d.rho_c_gcc << " alpha=" << d.alpha
@@ -716,6 +790,7 @@ int run_adapter_level(const ParsedArgs &pa) {
     if (pa.have_trim_t_hi) {
       ropts.trim_t_hi_rows = static_cast<int>(pa.trim_t_hi);
     }
+    if (pa.have_m_B) ropts.m_B_g = pa.m_B; // the first-law refit's m_j
     const eeos::RepairResult repair_result = eeos::repair_table(table, ropts);
     std::cout << "repair (in-memory): status="
               << (repair_result.status == eeos::Status::ok ? "ok" : "repaired")
@@ -743,8 +818,6 @@ int run_adapter_level(const ParsedArgs &pa) {
   if (pa.have_trim_t_hi && pa.no_repair) {
     bopts.trim_t_hi_rows = static_cast<int>(pa.trim_t_hi);
   }
-  const eeos::EntropyEOS adapter = eeos::build_entropy_eos(table, bopts);
-
   eeos::AdapterCheckOptions aopts;
   if (pa.have_node_stride) {
     aopts.node_stride = static_cast<size_t>(pa.node_stride);
@@ -756,7 +829,12 @@ int run_adapter_level(const ParsedArgs &pa) {
     aopts.worst_n = static_cast<size_t>(pa.worst);
   }
 
-  const eeos::AdapterReport report = eeos::check_adapter(adapter, table, aopts);
+  // 2.0.0: --representation free-energy audits the one-field build instead.
+  const eeos::AdapterReport report =
+      pa.representation == "free-energy"
+          ? eeos::check_adapter(eeos::build_free_energy_eos(table, bopts), table, aopts)
+          : eeos::check_adapter(eeos::build_entropy_eos(table, bopts), table, aopts);
+  std::cout << "representation: " << pa.representation << "\n";
   report.print(std::cout);
 
   if (pa.have_csv) {
@@ -780,6 +858,7 @@ int run_con2prim_level(const ParsedArgs &pa) {
     if (pa.have_trim_t_hi) {
       ropts.trim_t_hi_rows = static_cast<int>(pa.trim_t_hi);
     }
+    if (pa.have_m_B) ropts.m_B_g = pa.m_B; // the first-law refit's m_j
     const eeos::RepairResult repair_result = eeos::repair_table(table, ropts);
     std::cout << "repair (in-memory): status="
               << (repair_result.status == eeos::Status::ok ? "ok" : "repaired")
@@ -807,8 +886,6 @@ int run_con2prim_level(const ParsedArgs &pa) {
   if (pa.have_trim_t_hi && pa.no_repair) {
     bopts.trim_t_hi_rows = static_cast<int>(pa.trim_t_hi);
   }
-  const eeos::EntropyEOS adapter = eeos::build_entropy_eos(table, bopts);
-
   eeos::Con2PrimCheckOptions copts;
   if (pa.have_states) {
     copts.n_states = static_cast<size_t>(pa.states);
@@ -825,33 +902,38 @@ int run_con2prim_level(const ParsedArgs &pa) {
   if (pa.have_worst) {
     copts.worst_n = static_cast<size_t>(pa.worst);
   }
-  if (pa.have_rho_atm) {
-    copts.policy_rho_atm = pa.rho_atm;
+  if (pa.have_rho_min) {
+    copts.policy_rho_min = pa.rho_min;
   }
   if (pa.have_w_cap) {
     copts.policy_w_cap = pa.w_cap;
   }
 
-  // M3e: report the PRODUCTION policy defaults -- default_policy() with
-  // rho_atm = 10^x_lo * 10, ten times the table's own density floor, which is
-  // the value a caller of this library would plausibly start from (an
-  // atmosphere one decade above the tabulated minimum). The AUDIT's own
-  // policy differs deliberately, and reports its own rho_atm/w_cap in the
-  // report below -- see con2prim_audit.hpp's Con2PrimCheckOptions::
-  // policy_rho_atm/_w_cap for why (an atmosphere or rapidity threshold inside
-  // the audit's sampled range would make its false-positive measurement
-  // vacuous rather than informative).
+  // Report the PRODUCTION policy defaults -- default_projection() with
+  // rho_min = 10^x_lo * 10, ten times the table's own density floor, and
+  // default PolicyOptions: the values a caller of this library would
+  // plausibly start from. The AUDIT's own options differ deliberately, and
+  // are reported below -- see con2prim_audit.hpp's Con2PrimCheckOptions::
+  // policy_rho_min/_w_cap for why.
+  std::unique_ptr<eeos::EntropyEOS> two;
+  std::unique_ptr<eeos::FreeEnergyEOS> fe;
+  if (pa.representation == "free-energy") {
+    fe.reset(new eeos::FreeEnergyEOS(eeos::build_free_energy_eos(table, bopts)));
+  } else {
+    two.reset(new eeos::EntropyEOS(eeos::build_entropy_eos(table, bopts)));
+  }
+  std::cout << "representation: " << pa.representation << "\n";
   {
-    const eeos::EntropyEOSView view = adapter.view();
-    const eeos::PolicyOptions prod = eeos::default_policy(view, 10.0 * std::pow(10.0, view.x_lo));
-    std::cout << "policy defaults (production, rho_atm = 10^x_lo * 10): rho_atm=" << prod.rho_atm
-              << " rho_ceiling=" << prod.rho_ceiling << " w_cap=" << prod.w_cap
-              << " D_max=" << prod.D_max << " tau_max=" << prod.tau_max
-              << " collapse_to_atmosphere=" << (prod.collapse_to_atmosphere ? "true" : "false")
-              << "\n";
+    const double x_lo = fe ? fe->x_lo() : two->x_lo();
+    const double x_hi = fe ? fe->x_hi() : two->x_hi();
+    const eeos::ProjectionOptions prod{10.0 * std::pow(10.0, x_lo), std::pow(10.0, x_hi), std::acosh(100.0)};
+    const eeos::PolicyOptions pol;
+    std::cout << "policy defaults (production, rho_min = 10^x_lo * 10): rho_min=" << prod.rho_min
+              << " rho_max=" << prod.rho_max << " w_cap=" << prod.w_cap << " atm_trigger=" << pol.atm_trigger
+              << " collapse_to_atmosphere=" << (pol.collapse_to_atmosphere ? "true" : "false") << "\n";
   }
 
-  const eeos::Con2PrimReport report = eeos::check_con2prim(adapter, copts);
+  const eeos::Con2PrimReport report = fe ? eeos::check_con2prim(*fe, copts) : eeos::check_con2prim(*two, copts);
   report.print(std::cout);
 
   if (pa.have_csv) {
@@ -862,6 +944,29 @@ int run_con2prim_level(const ParsedArgs &pa) {
     return kExitFatal;
   }
   return eeos::con2prim_needs_attention(report) ? kExitViolation : kExitOk;
+}
+
+// 2.0.0: --level accuracy, the half-resolution protocol of
+// host/accuracy_audit.hpp (HANDOFF section 7). Same in-memory repair as the
+// adapter level. Diagnostic only: exits 0 unless a build fails.
+int run_accuracy_level(const ParsedArgs &pa) {
+  eeos::RawTable table = load_table(pa);
+  if (!pa.no_repair) {
+    eeos::RepairOptions ropts;
+    if (pa.have_trim_t_hi) ropts.trim_t_hi_rows = static_cast<int>(pa.trim_t_hi);
+    if (pa.have_m_B) ropts.m_B_g = pa.m_B; // the first-law refit's m_j
+    const eeos::RepairResult rr = eeos::repair_table(table, ropts);
+    std::cout << "repair (in-memory): entries=" << rr.entries.size() << " t_rows_dropped=" << rr.t_hi_rows_dropped
+              << "\n";
+  } else {
+    std::cout << "repair (in-memory): skipped (--no-repair)\n";
+  }
+  eeos::AccuracyOptions aopts;
+  if (pa.have_m_B) aopts.build.m_B_table_g = pa.m_B;
+  if (pa.have_trim_t_hi && pa.no_repair) aopts.build.trim_t_hi_rows = static_cast<int>(pa.trim_t_hi);
+  if (pa.have_points) aopts.n_points = static_cast<std::size_t>(pa.points);
+  eeos::check_accuracy(table, aopts).print(std::cout);
+  return kExitOk;
 }
 
 } // namespace
@@ -881,9 +986,9 @@ int main(int argc, char **argv) {
     return kExitUsage;
   }
 
-  if (pa.level != "table" && pa.level != "adapter" && pa.level != "con2prim") {
-    std::cerr << "eos_test: unknown --level '" << pa.level << "' (expected table, adapter, or "
-                 "con2prim)\n";
+  if (pa.level != "table" && pa.level != "adapter" && pa.level != "con2prim" && pa.level != "accuracy") {
+    std::cerr << "eos_test: unknown --level '" << pa.level << "' (expected table, adapter, con2prim, or "
+                 "accuracy)\n";
     return kExitUsage;
   }
 
@@ -893,6 +998,9 @@ int main(int argc, char **argv) {
     }
     if (pa.level == "adapter") {
       return run_adapter_level(pa);
+    }
+    if (pa.level == "accuracy") {
+      return run_accuracy_level(pa);
     }
     return run_con2prim_level(pa);
   } catch (const std::exception &e) {

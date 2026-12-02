@@ -65,6 +65,26 @@ struct OffsetDefect {
   double offset = 0.0;
 };
 
+// Replaces "entropy" in the same kind of inclusive block as FlattenDefect
+// with a tiny positive value that doubles per T row,
+//
+//   s = scale * 2^(jT - jT0)                                   [kB/baryon]
+//
+// leaving "logenergy" alone (2.0.0, HANDOFF WP2/WP5). Where s stays below
+// the model's 1.5 g, Phi = eps - T s rises with T over the block's rows:
+// a rising free energy with positive entropy, which is what DD2's cold
+// matter shows (eos-free-energy.md) and what the free-energy repair's
+// treatment 1 can fix by an edit of eps alone -- unlike OffsetDefect's
+// negative-entropy corner, where Phi legitimately rises. The entropy stays
+// increasing in T as long as the block's top value stays below the row
+// above it. A non-positive scale throws std::invalid_argument.
+struct LowEntropyDefect {
+  size_t irho0 = 0, irho1 = 0;
+  size_t kYe0 = 0, kYe1 = 0;
+  size_t jT0 = 0, jT1 = 0;
+  double scale = 0.0;
+};
+
 // Adds a smooth power-law stiffening term to the *physical* specific energy:
 //
 //   eps_cgs(rho,T,Ye) += amplitude * (rho / rho_c_gcc)^alpha        [erg/g]
@@ -161,6 +181,15 @@ struct SyntheticOptions {
   // check.hpp). Off by default: every existing caller/test that only looks
   // at "logenergy"/"entropy"/"logpress" is unaffected.
   bool with_aux_fields = false;
+  // 2.0.0: add the datasets build_composition() reads -- mu_e, muhat, munu,
+  // Xn, Xp, Xa, Xh, Xl, Abar, Zbar (replacing the auxiliary mu_e). Not
+  // physics: each is multilinear in (a, b, c), the table's (log10 rho,
+  // log10 T, Ye) mapped onto [0, 1], so trilinear interpolation reproduces
+  // them exactly anywhere in the box:
+  //   mu_e = 5 + 20a + 3b + 40c + 2abc, muhat = 2 + 30a - b + 10c (MeV)
+  //   Xn = 0.1 + 0.2a, Xp = 0.1 + 0.1b, Xa = 0.1 + 0.1c, Xl = 0.05ab,
+  //   Xh = 1 - Xn - Xp - Xa - Xl, Abar = 50 + 10a + 20c + 5ab, Zbar = 20 + 5b + 8c
+  bool with_composition = false;
 
   // Defects to apply after the core (+ aux, if enabled) fields are
   // generated. All optional (default-empty) and independent of each other;
@@ -169,6 +198,7 @@ struct SyntheticOptions {
   std::vector<FlattenDefect> flatten;
   std::vector<WiggleDefect> wiggle;
   std::vector<OffsetDefect> offset;
+  std::vector<LowEntropyDefect> low_entropy;
   std::vector<StiffenDefect> stiffen;
   std::vector<SeamDefect> seam;
   std::vector<SeededViolation> seed;
@@ -224,12 +254,14 @@ double synthetic_cs2(double rho_gcc, double temp_MeV, double ye, const Synthetic
 //   1. opts.flatten  (plateaus)
 //   2. opts.wiggle    (oscillatory perturbation)
 //   3. opts.offset    (constant shift)
+//      opts.low_entropy (tiny positive entropy; 2.0.0, after offset)
 //   4. opts.stiffen   (smooth high-density power-law energy excess)
 //   5. opts.seam      (rho-column stitching seam at high T)
 //   6. opts.seed      (existing per-point additive violations)
 //   7. opts.setvalue  (outright sets, last, so a planted Inf/NaN cannot be
 //                       perturbed by any earlier or later step)
-// Every FlattenDefect/WiggleDefect/OffsetDefect/SetValue index (and, for the
+// Every FlattenDefect/WiggleDefect/OffsetDefect/LowEntropyDefect/SetValue
+// index (and, for the
 // block defects, irho0<=irho1, kYe0<=kYe1, jT0<=jT1) is validated against
 // the table's actual grid size; an out-of-range index throws
 // std::out_of_range (as does naming a field the table does not have, via
@@ -250,6 +282,9 @@ RawTable make_synthetic_table(const SyntheticOptions &opts = SyntheticOptions())
 //   - a "entropy" OffsetDefect at the low-rho/low-T/low-Ye corner, driving
 //     that whole block negative (mimics SRO's slightly negative cold-corner
 //     entropies);
+//   - a LowEntropyDefect at irho 22-24, kYe 6-7, jT 0-2 (s = 0.1, 0.2,
+//     0.4), where the free energy rises with T at positive entropy (mimics
+//     DD2's cold matter; free_energy_rising and first_law_bracket);
 //   - a "logenergy" StiffenDefect making the top rho cells superluminal at
 //     every T and Ye (mimics the LS220/SRO acausal high-density corner --
 //     eos-causality-repair.md S2 -- and exercises repair's causal-cap stage);

@@ -329,13 +329,13 @@ TEST_CASE("M3g log-sigma u-high tail: C2 at the seam and exactly exponential bey
 // this table the one that actually exercises the clamp; the real tables
 // (test 7) are radiation-like at their hot seam and never trip it.
 
-TEST_CASE("M3g: the whole u-high extension band is causal on the synthetic gas") {
+TEST_CASE("M3g: the whole u-high extension band is causal and accurate on the synthetic gas") {
   SyntheticOptions opts;
   EntropyEOS adapter = build_synthetic(opts);
   const EntropyEOSView view = adapter.view();
 
   size_t n = 0, n_clamped = 0, n_floor_wins = 0, n_cs2_nonpos = 0;
-  double cs2_max = -1e300, cs2_min = 1e300;
+  double cs2_max = -1e300, cs2_min = 1e300, cs2_err_max = 0.0;
 
   const int na = static_cast<int>(eeos_n(60, 20));
   const int nb = static_cast<int>(eeos_n(12, 6));
@@ -360,23 +360,100 @@ TEST_CASE("M3g: the whole u-high extension band is causal on the synthetic gas")
         cs2_max = std::max(cs2_max, pt.cs2);
         cs2_min = std::min(cs2_min, pt.cs2);
         if (pt.cs2 <= 0.0) ++n_cs2_nonpos;
+        // The ideal gas's own c_s^2 continues smoothly past T_max, and the
+        // tail reproduces it (kappa ~ 1 here: rho* ~ rho).
+        const double exact = synthetic_cs2(std::pow(10.0, x) / adapter.kappa(), std::pow(10.0, u), y, opts);
+        cs2_err_max = std::max(cs2_err_max, std::fabs(pt.cs2 - exact) / exact);
         ++n;
       }
     }
   }
-  // c_s^2 <= 0 is REPORTED, not asserted: physicality in the extension is not
-  // guaranteed by design (eos-adapter-F-to-U.md S7 -- the tails are an escape
-  // hatch for the solver, not a claim of physical validity far from the
-  // table), and the only property the con2prim S9 inner-solve proof needs is
-  // c_s^2 < 1, which IS asserted above. On this table the clamp's strongly
-  // negative L_uu inside the single blend cell does drive c_s^2 slightly
-  // negative in places; on the real tables the clamp never fires and this
-  // count is 0. Same convention as tests/test_adapter_audit.cpp test 6.
+  // 2.0.0: before the cap's gate (detail::aeval_cap_weight()) M3g's radiation
+  // trigger fired at every seam point of this ideal gas, gave L a
+  // second-derivative jump at u_hi and drove c_s^2 to [-0.24, 0.013] across
+  // the band (3600 points <= 0, the whole first blend cell). The uncapped
+  // tail's asymptote is the gas's 2/3, far below the cap, so the gate keeps
+  // the cap off and the band is physical: c_s^2 > 0 and within a few percent
+  // of exact (measured: [0.087, 0.39], 2.6 %).
   MESSAGE("M3g synthetic u-high band: n=" << n << " cs2 in [" << cs2_min << ", " << cs2_max
-                                           << "] cs2<=0: " << n_cs2_nonpos << " clamped seam points="
-                                           << n_clamped << " floor_wins=" << n_floor_wins);
-  CHECK(n_clamped > 0);      // the ideal gas is exactly the case that needs the clamp
-  CHECK(n_floor_wins == 0);  // ...and the monotonicity floor never has to override it
+                                           << "] cs2<=0: " << n_cs2_nonpos << " max rel err " << cs2_err_max
+                                           << " clamped seam points=" << n_clamped
+                                           << " floor_wins=" << n_floor_wins);
+  CHECK(n_cs2_nonpos == 0);
+  CHECK(cs2_err_max < 0.05);
+  CHECK(n_clamped == 0);     // the gate keeps M3g's cap off on the ideal gas
+  CHECK(n_floor_wins == 0);
+}
+
+TEST_CASE("2.0.0: U is C2 across the u_hi seam on the synthetic gas (cs2, U_rhorho, U_rhos continuous)") {
+  SyntheticOptions opts;
+  EntropyEOS adapter = build_synthetic(opts);
+  const EntropyEOSView view = adapter.view();
+  double worst_cs2 = 0.0, worst_rr = 0.0, worst_rs = 0.0;
+  for (const double x : {view.x_lo + 0.3, view.x_lo + 2.5, 0.5 * (view.x_lo + view.x_hi), view.x_hi - 1.0}) {
+    for (const double y : {0.1, 0.25, 0.4}) {
+      const double eps = 1e-9;
+      const EOSPoint a = view.eval_at(x, view.u_hi - eps, y, 0u, 0);
+      const EOSPoint b = view.eval_at(x, view.u_hi + eps, y, 0u, 0);
+      worst_cs2 = std::max(worst_cs2, std::fabs(a.cs2 - b.cs2));
+      worst_rr = std::max(worst_rr, rel_err(b.U_rhorho, a.U_rhorho));
+      worst_rs = std::max(worst_rs, rel_err(b.U_rhos, a.U_rhos));
+    }
+  }
+  MESSAGE("u_hi seam jumps: cs2 " << worst_cs2 << " U_rhorho " << worst_rr << " U_rhos " << worst_rs);
+  CHECK(worst_cs2 < 1e-6);
+  CHECK(worst_rr < 1e-5);
+  CHECK(worst_rs < 1e-5);
+}
+
+TEST_CASE("2.0.0: aeval_u_high_effective -- M3g's cap where the tail would reach it, the floored track where not") {
+  using eeos::detail::Track1D;
+  using eeos::detail::TailSpec;
+  const double w = 0.1, ln10 = eeos::detail::kLn10;
+  const Track1D f_in{1.0, 3.0, 0.5};           // L, L_u, L_uu at the seam
+  TailSpec spec{w, 1e-3, /*m_cap=*/1.0};       // phase-2 slope 3.025 > m_cap: the cap binds
+  spec.lock_alpha = 1.0;
+  spec.lock_cap = 0.95;
+  const Track1D capped = eeos::detail::aeval_capped_effective(f_in, w, spec.m_floor, spec.m_cap);
+  const Track1D floored = eeos::detail::aeval_floor_slope(f_in, 1.0, w, spec.m_floor);
+  REQUIRE(capped.f2 != floored.f2);
+  // Radiation seam (A = -1, sigma's g_x = -ln10, no x-curvature): c_inf =
+  // ln10 r - 1 = 5.97, far above the cap -- exactly M3g's track.
+  spec.lock_gx = -ln10;
+  const Track1D rad = eeos::detail::aeval_u_high_effective(f_in, -1.0, 0.0, spec);
+  CHECK(rad.f1 == capped.f1);
+  CHECK(rad.f2 == capped.f2);
+  // Ideal-gas-like seam (L_x = 0, small g_x): c_inf = -r g_x = 0.15, far below
+  // the cap -- exactly the floored track, C2 at the seam.
+  spec.lock_gx = -0.05;
+  const Track1D gas = eeos::detail::aeval_u_high_effective(f_in, 0.0, 0.0, spec);
+  CHECK(gas.f1 == floored.f1);
+  CHECK(gas.f2 == floored.f2);
+  // A cap that does not bind leaves the floored track bit-for-bit, whatever c_inf.
+  spec.m_cap = 10.0;
+  spec.lock_gx = -ln10;
+  const Track1D loose = eeos::detail::aeval_u_high_effective(f_in, -1.0, 0.0, spec);
+  CHECK(loose.f2 == floored.f2);
+}
+
+TEST_CASE("2.0.0: M3g cap gate -- off well below the cap, full at and above it, NaN keeps the cap") {
+  const double cap = 0.95;
+  CHECK(eeos::detail::aeval_cap_weight(2.0 / 3.0, cap) == 0.0);
+  CHECK(eeos::detail::aeval_cap_weight(cap - eeos::detail::kLockGateWidth, cap) == 0.0);
+  // At the gate's upper edge z = (cap - (cap - width))/width is 1 only up to rounding
+  // (whether it is exact depends on the compiler's contraction), so allow an ulp or so.
+  CHECK(eeos::detail::aeval_cap_weight(cap, cap) > 1.0 - 1e-14);
+  CHECK(eeos::detail::aeval_cap_weight(cap, cap) <= 1.0);
+  CHECK(eeos::detail::aeval_cap_weight(1.5, cap) == 1.0);
+  CHECK(eeos::detail::aeval_cap_weight(eeos::nan_real(), cap) == 1.0);
+  const double mid = eeos::detail::aeval_cap_weight(cap - 0.5 * eeos::detail::kLockGateWidth, cap);
+  CHECK(mid > 0.4);
+  CHECK(mid < 0.6);
+  // A radiation seam (A = -1, B = -ln10, C = D = 0): c_inf = b/alpha - 1, M3g's
+  // own trigger, so the gate reduces to M3g there.
+  const double r = 4.0 / 3.0; // b/alpha = (1 + 1/3), i.e. c_inf = 1/3
+  CHECK(std::fabs(eeos::detail::aeval_tail_c_inf(-1.0, -eeos::detail::kLn10, 0.0, 0.0, r / eeos::detail::kLn10) -
+                  (r - 1.0)) < 1e-14);
 }
 
 // ==========================================================================

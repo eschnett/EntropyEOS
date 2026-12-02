@@ -61,6 +61,17 @@ struct CheckClassResult {
   };
   std::vector<Loc> worst;
 
+  // 2.0.0: how many points (intervals, columns) the class evaluated, so a
+  // reader can form count / n_evaluated; and an optional breakdown of the
+  // count by a coordinate bin (label, count, evaluated), printed after the
+  // class (first_law_bracket by T decade, free_energy_rising by density).
+  size_t n_evaluated = 0;
+  struct Bin {
+    std::string label;
+    size_t count = 0, evaluated = 0;
+  };
+  std::vector<Bin> breakdown;
+
   // Sentinel: a class that needed a stored field the table doesn't have
   // (currently only "maxwell_consistency", when "logpress" is absent) is
   // still recorded, with `max`/`rms` set to NaN, so the report -- and

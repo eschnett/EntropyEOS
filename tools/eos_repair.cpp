@@ -17,11 +17,10 @@
 //   eos_repair IN.h5 OUT.h5 [--min-slope-s X] [--min-slope-loge X]
 //              [--no-seam-blend] [--no-spline-safe] [--no-spline-safe-3d]
 //              [--no-causal-cap] [--cs2-cap X] [--causal-mono-slack X]
-//              [--trim-t-hi N] [--log FILE]
-//   eos_repair --check-only IN.h5 [--min-slope-s X] [--min-slope-loge X]
-//              [--no-seam-blend] [--no-spline-safe] [--no-spline-safe-3d]
-//              [--no-causal-cap] [--cs2-cap X] [--causal-mono-slack X]
-//              [--trim-t-hi N]
+//              [--trim-t-hi N] [--free-energy-monotone]
+//              [--no-first-law-refit | --first-law-concave] [--m-B GRAMS]
+//              [--log FILE]
+//   eos_repair --check-only IN.h5 [the same options, without --log]
 //   eos_repair --version
 //
 // Exit codes: 0 = already clean (which includes re-repairing an
@@ -60,11 +59,10 @@ void print_usage(std::ostream &os) {
         "  eos_repair IN.h5 OUT.h5 [--min-slope-s X] [--min-slope-loge X]\n"
         "             [--no-seam-blend] [--no-spline-safe] [--no-spline-safe-3d]\n"
         "             [--no-causal-cap] [--cs2-cap X] [--causal-mono-slack X]\n"
-        "             [--trim-t-hi N] [--log FILE]\n"
-        "  eos_repair --check-only IN.h5 [--min-slope-s X] [--min-slope-loge X]\n"
-        "             [--no-seam-blend] [--no-spline-safe] [--no-spline-safe-3d]\n"
-        "             [--no-causal-cap] [--cs2-cap X] [--causal-mono-slack X]\n"
-        "             [--trim-t-hi N]\n"
+        "             [--trim-t-hi N] [--free-energy-monotone]\n"
+        "             [--no-first-law-refit | --first-law-concave] [--m-B GRAMS]\n"
+        "             [--log FILE]\n"
+        "  eos_repair --check-only IN.h5 [the same options, without --log]\n"
         "  eos_repair --version\n"
         "\n"
         "First -- unless --no-seam-blend -- the seam-blend stage (1.2.0, CODE.md\n"
@@ -141,6 +139,28 @@ void print_usage(std::ostream &os) {
         "                      (RepairOptions::causal_cap = false); the table's\n"
         "                      acausal high-density corner then passes through\n"
         "                      unchanged. On by default.\n"
+        "  --free-energy-monotone  2.0.0, opt-in: make the free energy\n"
+        "                      Phi = eps - T s non-increasing in T per column by\n"
+        "                      editing logenergy; columns where eps would stop\n"
+        "                      increasing are skipped and counted\n"
+        "                      (RepairOptions::free_energy_monotone)\n"
+        "  --no-first-law-refit  skip the first-law refit, which is ON by default\n"
+        "                      since 2.0.0: in columns that violate the first-law\n"
+        "                      bracket the entropy steps are moved into it (energy\n"
+        "                      kept); columns with negative entropy or where s would\n"
+        "                      stop increasing are skipped, and a guard keeps only\n"
+        "                      edits the other stages would leave alone and that\n"
+        "                      grow no (4,4,4) or c_s^2 audit count\n"
+        "                      (RepairOptions::first_law_refit = false pins the 1.x\n"
+        "                      repair). --first-law-refit turns it back on; the\n"
+        "                      later of the two wins.\n"
+        "  --first-law-concave the refit's other form: a concave non-increasing Phi,\n"
+        "                      editing entropy and logenergy\n"
+        "                      (RepairOptions::first_law_entropy_only = false);\n"
+        "                      a usage error together with --no-first-law-refit\n"
+        "  --m-B GRAMS         the table's baryon mass, used by the first-law refit\n"
+        "                      and --free-energy-monotone (default the amu; SRO and\n"
+        "                      APR tables use 1.67492749804e-24)\n"
         "  --cs2-cap X         target slope of the causality projection, in\n"
         "                      units of c^2 (RepairOptions::cs2_cap; default\n"
         "                      0.95 -- deliberately below the audit threshold\n"
@@ -191,6 +211,11 @@ struct ParsedArgs {
   bool no_spline_safe = false;
   bool no_spline_safe_3d = false;
   bool no_causal_cap = false;
+  bool free_energy_monotone = false;
+  bool first_law_refit = true;
+  bool first_law_concave = false;
+  bool have_m_B = false;
+  double m_B = 0.0;
   bool have_cs2_cap = false;
   double cs2_cap = 0.0;
   bool have_causal_mono_slack = false;
@@ -250,6 +275,31 @@ bool parse_args(const std::vector<std::string> &args, ParsedArgs &out) {
       out.no_spline_safe_3d = true;
     } else if (a == "--no-causal-cap") {
       out.no_causal_cap = true;
+    } else if (a == "--free-energy-monotone") {
+      out.free_energy_monotone = true;
+    } else if (a == "--first-law-refit") {
+      out.first_law_refit = true;
+    } else if (a == "--no-first-law-refit") {
+      out.first_law_refit = false;
+    } else if (a == "--first-law-concave") {
+      out.first_law_concave = true;
+    } else if (a == "--m-B") {
+      if (i + 1 >= args.size()) {
+        std::cerr << "eos_repair: option '--m-B' requires a value\n\n";
+        print_usage(std::cerr);
+        return false;
+      }
+      try {
+        out.m_B = std::stod(args[++i]);
+      } catch (const std::exception &) {
+        out.m_B = 0.0;
+      }
+      if (!(out.m_B > 0.0)) {
+        std::cerr << "eos_repair: --m-B must be a positive number of grams\n\n";
+        print_usage(std::cerr);
+        return false;
+      }
+      out.have_m_B = true;
     } else if (a == "--cs2-cap") {
       if (i + 1 >= args.size()) {
         std::cerr << "eos_repair: option '--cs2-cap' requires a value\n\n";
@@ -326,6 +376,13 @@ bool parse_args(const std::vector<std::string> &args, ParsedArgs &out) {
     }
   }
 
+  if (out.first_law_concave && !out.first_law_refit) {
+    std::cerr << "eos_repair: --first-law-concave selects the refit's form and is not valid together with "
+                 "--no-first-law-refit\n\n";
+    print_usage(std::cerr);
+    return false;
+  }
+
   if (out.check_only) {
     if (out.have_log) {
       std::cerr << "eos_repair: --log is not valid together with --check-only\n\n";
@@ -390,6 +447,10 @@ void write_log(const std::string &log_path, const std::string &in_path, const st
   log << "anchor_pad:          " << options.anchor_pad << "\n";
   log << "causal_mono_slack:   " << options.causal_mono_slack << "\n";
   log << "trim_t_hi_rows:      " << options.trim_t_hi_rows << "\n";
+  log << "free_energy_monotone: " << (options.free_energy_monotone ? "on" : "off") << "\n";
+  log << "first_law_refit:     " << (options.first_law_refit ? "on" : "off") << "\n";
+  log << "first_law_form:      " << (options.first_law_entropy_only ? "entropy-only" : "concave") << "\n";
+  log << "m_B_g:               " << std::setprecision(12) << options.m_B_g << std::setprecision(6) << "\n";
   log << "timestamp:           " << std::put_time(&now_tm, "%Y-%m-%dT%H:%M:%SZ") << "\n";
   log << "\n";
 
@@ -497,6 +558,12 @@ int main(int argc, char **argv) {
     if (pa.no_causal_cap) {
       repair_opts.causal_cap = false;
     }
+    repair_opts.free_energy_monotone = pa.free_energy_monotone;
+    repair_opts.first_law_refit = pa.first_law_refit;
+    repair_opts.first_law_entropy_only = !pa.first_law_concave;
+    if (pa.have_m_B) {
+      repair_opts.m_B_g = pa.m_B;
+    }
     if (pa.have_cs2_cap) {
       repair_opts.cs2_cap = pa.cs2_cap;
     }
@@ -516,7 +583,7 @@ int main(int argc, char **argv) {
 
     if (pa.check_only) {
       std::cout << "eos_repair --check-only: "
-                << (!changed ? std::string("table already satisfies monotonicity (0 changes)")
+                << (!changed ? std::string("no repair stage would change the table (0 changes)")
                              : "would repair " + std::to_string(result.entries.size()) +
                                    " value(s) and drop " + std::to_string(result.t_hi_rows_dropped) +
                                    " T row(s)")

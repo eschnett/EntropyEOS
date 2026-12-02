@@ -14,12 +14,17 @@ $U(\rho, s, Y_e)$ with all the derivatives a solver wants; and a `prim2con`/`con
 pair built on that potential, which uses entropy and rapidity as its iteration variables
 and offers a safe path that never fails. The run-time half of the library is
 header-only, allocation-free and exception-free, so it compiles for a GPU as well as a
-CPU.
+CPU. Alongside these it offers, opt-in, a second representation of the potential built
+from one fitted free energy, closed-form ideal-gas and polytropic EOSs behind the same
+interface, the table's composition for neutrino rates, and cold β-equilibrium for
+neutron-star initial data.
 
-The design is written up in three companion documents:
+The design is written up in companion documents:
 [`con2prim-entropy-rapidity.md`](con2prim-entropy-rapidity.md) for the physics of the
-inversion, [`eos-adapter-F-to-U.md`](eos-adapter-F-to-U.md) for the $F \to U$ adapter,
-and [`CODE.md`](CODE.md) for the code design, milestones, and measured results.
+inversion and the state policy, [`eos-adapter-F-to-U.md`](eos-adapter-F-to-U.md) for the
+$F \to U$ adapter, [`eos-free-energy.md`](eos-free-energy.md) for the free-energy
+representation, and [`CODE.md`](CODE.md) for the code design, milestones, and measured
+results.
 [`RELATED.md`](RELATED.md) surveys the related software and publications, and says where
 this work sits among them.
 
@@ -225,7 +230,7 @@ Everything rests on the notion of a **valid state**: one the library can accept,
 evaluate and return without failing. Validity is a set of bounds on the primitive
 variables,
 
-$$\rho \in [\rho_{\rm atm},\, \rho_{\rm ceiling}], \qquad
+$$\rho \in [\rho_{\min},\, \rho_{\max}], \qquad
 Y_e \in [Y_{\min}, Y_{\max}], \qquad
 w \in [0, w_{\rm cap}], \qquad
 s \in [\,s_{\min}(\rho, Y_e),\, s_{\max}(\rho, Y_e)\,],$$
@@ -241,11 +246,12 @@ pair of spline evaluations, and any clamp of $s$ is taken at the already-clamped
 $(\rho, Y_e)$ rather than against a global range.
 
 Those edges are the physics a caller actually cares about. The **EOS table range** sets
-the temperature limits and the top of the density range; the **atmosphere**
-$\rho_{\rm atm}$ sets the bottom, below which there is no fluid worth evolving; and
-**gravitational collapse** sets the ceilings — inside a forming horizon $D$ and $\tau$
-grow without bound, and replacing such a point by atmosphere is the converse of
-atmosphere handling, a kind of hydro excision.
+the temperature limits and, by default, the top of the density range; the **atmosphere**
+density $\rho_{\min}$ sets the bottom, below which there is no fluid worth evolving; and
+the **rapidity cap** keeps the Lorentz factor finite (by default $W \le 100$). Inside a
+forming horizon $D$ and $\tau$ grow without bound; such a state lands on the
+$\rho_{\max}$ face, and whether to replace it by atmosphere — a kind of hydro excision —
+is the caller's decision.
 
 The contract of a function processing a hydrodynamic state (not just
 in this library, but in the whole evolution code) should then be:
@@ -262,37 +268,53 @@ came from, and whether the returned $c_s^2$ lies outside $(0, 1)$ (`flag_cs2_aca
 `flag_cs2_nonpositive`, or both via `flag_cs2_out_of_range`). The returned `cs2` itself
 is never clamped — the Newton consumes it — so a caller computing characteristic speeds
 uses `signal_cs2(pt.cs2)`, which clamps into $[0, 1]$ and maps NaN to 1, for that
-purpose only. Mapping invalid states back to valid ones is the job of the policy layer:
-`PolicyOptions` holds the thresholds, `default_policy(view, rho_atm)` derives all of
-them but $\rho_{\rm atm}$ from the built adapter, and `project_prim_state()` clamps a
-state into validity in place and reports what it changed. Projection is idempotent, so
-projecting an already-valid state is a no-op that reports nothing.
+purpose only. Mapping invalid states back to valid ones is the job of the state policy,
+which since 2.0.0 has two levels. `ProjectionOptions` describes the valid range, and
+`default_projection(view, rho_min)` derives all of it but $\rho_{\min}$ from the built
+EOS; `project_prim_state()` returns the closest valid primitive state and reports which
+bounds it hit. Projection is idempotent, so projecting an already-valid state is a no-op
+that reports nothing. `inside_window()` is the validity test for states a caller makes
+itself, by reconstruction for instance: every state the library returns passes it.
 
 For valid states `prim2con` is then straightforward, it has a closed form and cannot fail.
 `con2prim` is where the contract has a cost. In the good case it is
 simply the inverse: it converges, the recovered primitives are valid, and `prim2con` of
 them reproduces the conserved input. But it *cannot* decide in advance whether a
-conserved state is valid at all. Cheap necessary conditions exist — non-finite input,
-$D \le 0$, $D$ or $\tau$ past the collapse ceilings, $D$ below the atmosphere trigger —
+conserved state is valid at all. Cheap sufficient conditions exist — non-finite input,
+$D \le 0$, $D < \rho_{\min}$, $D > \rho_{\max}\cosh w_{\rm cap}$, $Y_e$ out of range —
 yet the real question, whether some $(s, w)$ in the box maps to these conservatives, is
 answered only by attempting the solve. So either `con2prim_safe()` succeeds, producing a
-valid state that reproduces its input, or `con2prim_safe()` "fails" and chooses a new
-valid state by policy: an $s$-floor projection that keeps the inner solve's own $w$, a
-ceiling projection along the adiabat, a $w$-cap, or a full atmosphere reset. Every clamp
-reports itself in `policy_flags`; in particular `flag_pol_rho_floored` says that the
-repair raised $\rho$ to $\rho_{\rm atm}$ without resetting the state, so the returned
-conservatives carry more rest mass and momentum than the input. A caller that wants
-such a point at rest has to do that itself.
+valid state that reproduces its input, or it projects: it returns the valid state
+*closest* to the input, by one rule per bound. Each bound fixes one primitive and frees
+one conserved variable, moving it one way: on the entropy floor $\tau$ is raised, on the
+entropy ceiling $\tau$ is lowered, on the rapidity cap $S$ is lowered, on the density
+ceiling $D$ is lowered, on the density floor $S$ is lowered (and $D$ raised only if it lay
+below $\rho_{\min}$), and everything else is kept. Every active bound reports itself in
+`policy_flags` (`flag_pol_s_floored`, `flag_pol_w_ceiled`, …). That is level 1, and it
+is mechanics: it never decides that a state is atmosphere. Level 2,
+`apply_policy()`, is physics: the reference implementation replaces a state by the
+atmosphere where it went below the density floor, failed to solve, or (optionally)
+collapsed, and sets `flag_pol_atmosphere`; an evolution code with its own rules replaces
+that function rather than configuring it. `policy_decides()` and `policy_atmosphere()`
+skip the solve for states the reference policy would send to the atmosphere anyway.
 
-What makes the second ("failure") branch usable is that it returns *both* the new primitives and the
+What makes the projection usable is that it returns *both* the new primitives and the
 conserved state that `prim2con` generates from them. The caller adopts those
 conservatives. Because every repair goes through
 primitives, the identity
 `con2prim(returned cons) == returned prims` holds by construction,
-and it is verified as a property in the self-tests. `con2prim_safe()`
+and it is verified as a property in the self-tests, together with the rest of the
+contract: a set flag means the state lies on that bound, no flag means the input came
+back bit for bit, and every output is a fixed point. `con2prim_safe()`
 never fails for any input whatsoever, including non-finite garbage. Physics fidelity is
 explicitly *not* a goal in the excision regime; the point is to keep the evolution going
 with a state that is valid and exactly solvable, however bad the physics has become.
+
+Both functions come in two stages (`con2prim_start()`/`con2prim_finish()`, and the same
+for `con2prim_safe`): the first does the cheap common case, a seeded Newton solve, and
+the second the rare expensive fallback, so that a GPU code can run the second only on
+the few states that need it. The solver never evaluates the EOS above the table's
+density range, where the table's extension is acausal and would offer spurious roots.
 
 Two practical notes for consumers. Everything the run-time path needs lives in
 `entropy_eos/core/`: header-only, no STL containers, no exceptions, no allocation, no
@@ -315,9 +337,16 @@ them. Both are library functions first, with the command-line tools as thin wrap
 after loading a table — and reports structural problems (axes, finiteness, required
 fields), range and positivity, monotonicity in $T$ of entropy and energy with violation
 counts and locations, Maxwell-consistency diagnostics against the stored pressure, and
-the stored $c_s^2$ against a finite-difference estimate. `check_adapter()` and
-`check_con2prim()` extend the same pattern to the built adapter and to the solver, so a
-table can be audited at every level it will actually be used at.
+the stored $c_s^2$ against a finite-difference estimate. Since 2.0.0 it also tests the
+first law directly: whether the energy's change between adjacent temperatures lies
+between $T\,\Delta s$ at the two ends (violated at 16–20% of intervals on LS220, DD2 and
+SFHo, nearly all below 0.1 MeV, and at 0.1% on SRO's LS220), and whether the free energy
+$\epsilon - Ts$ ever rises with temperature, which the first law forbids (in 21–28% of
+the columns of LS220, DD2 and SFHo). The two-field adapter does not need either to hold;
+a free-energy representation does. `check_adapter()` and `check_con2prim()` extend the
+same pattern to the built adapter and to the solver, so a table can be audited at every
+level it will actually be used at, and `eos_test --level accuracy` measures how much
+accuracy each representation keeps when the table's resolution is halved.
 
 `repair_table()`, and the `eos_repair` tool over it, then makes a table satisfy the hard
 requirements. The intent is that this happens **once, before a simulation campaign**:
@@ -426,6 +455,18 @@ Repairing the *data* this way, rather than clamping $c_s^2$ at run time, is deli
 clamped $c_s^2$ corresponds to no single potential $U$, and would silently break the
 identities the Newton algorithm is built on.
 
+Since 2.0.0 a last stage restores the **first law** where it can: in each column whose
+energy and entropy steps contradict $d\epsilon = T\,ds$ between neighbouring
+temperatures, it changes the entropy steps until they agree. It runs under a guard that
+keeps an edit only if no earlier stage would undo it and no monotonicity or causality
+count gets worse, because on most tables a fully first-law-consistent entropy is not
+spline-safe or causal. What survives is modest: first-law violations fall by 13 % on
+LS220, 6.5 % on SRO, 5.4 % on SFHo and well under 1 % on DD2 and APR, all near the cold
+end of the table; the adapter and con2prim results are unchanged. It is on by default
+(`--no-first-law-refit` turns it off) and needs the table's baryon mass (`--m-B`). A
+second free-energy stage, which edits only the energy (`--free-energy-monotone`), stays
+off by default. Details: [`eos-free-energy.md`](eos-free-energy.md) §8.
+
 Two properties tie the stages together. The result is **deterministic** — every stage's
 outcome is independent of thread count and scheduling, so one input always yields the
 same bytes. And repair is **idempotent** in the case that matters: a second run over a
@@ -461,6 +502,53 @@ seam-blend window), an unlocked tail drifts linearly with depth until $p$ turns
 negative. The lock is applied only where the locked tail's own asymptote stays causal. $Y_e$ is the exception to all of this: it is
 exact and never iterated, so it is simply clamped and flagged.
 
+The build also fits a small **seed table**, the temperature as a function of density,
+entropy and $Y_e$ at half the table's resolution, from which an evaluation without a
+warm start begins its temperature search: on the real tables a cold evaluation takes
+about 2.7 iterations instead of 9.4. Inside the table a warm or seeded search first runs
+on a one-dimensional slice of the entropy fit, four coefficients per iteration instead
+of 64. Neither changes what an evaluation returns beyond the search's own tolerance.
+
+### Beyond the default adapter
+
+Version 2.0.0 adds four things alongside the two-field adapter, each opt-in.
+
+**A free-energy view.** `build_free_energy_eos()` fits one field, the free energy
+$\Phi = \epsilon - Ts$ per unit mass, instead of the entropy and the energy, and
+`FreeEnergyEOSView` evaluates the same $U(\rho, s, Y_e)$ from it. Temperature and
+pressure are then derivatives of a single fitted potential, as in Swesty's construction:
+the temperature cannot be negative, the coefficient memory halves, and only second
+derivatives of $\Phi$ are needed, so cubic splines suffice. The price is a temperature
+10–20 times less accurate at the median (the entropy is now a derivative of the fit),
+an entropy that is not guaranteed to increase with temperature, and domain extensions
+of lower quality. Where a table violates the first law the two views are *different
+potentials*: on DD2 their pressures differ by more than 10% at 3% of points. The
+two-field adapter remains the default and the recommendation;
+[`eos-free-energy.md`](eos-free-energy.md) has the design and the measurements.
+
+**Analytic EOSs.** `IdealGasEOS` (a $\Gamma$-law gas) and `HybridEOS` (a generalized
+piecewise polytrope, O'Boyle et al. 2020, with a thermal ideal-gas part) are
+closed-form potentials behind the same interface, so `prim2con`, `con2prim` and the
+state policy run unchanged on the standard relativistic tests — shock tubes, TOV stars —
+that no nuclear table can host. Every solver function is a template over the EOS type.
+
+**The composition.** `build_composition()` and `composition(view, rho, T, ye)` give the
+electron, nucleon and neutrino chemical potentials, the mass fractions of free neutrons
+and protons, $\alpha$ particles, heavy nuclei and light clusters, and the mean heavy
+nucleus, for neutrino leakage rates. They are interpolated trilinearly on the table's
+own grid, which keeps mass fractions in $[0, 1]$ across phase boundaries, and the
+tables' differing conventions (whether $\hat\mu$ includes the neutron–proton mass
+difference, which light clusters exist) are resolved once at build, so every table
+looks the same to a kernel. A fingerprint of the table ties a composition to the EOS
+built from the same file.
+
+**Cold β-equilibrium.** `cold_beta_slice()` builds the cold, neutrinoless equilibrium
+states of a table once, and `beta_equilibrium_at_p()` (or `_at_rho`, `_at_g`) returns
+one, for neutron-star initial data. The composition is chosen by least Gibbs energy at
+fixed pressure, as in a star, where gravity stacks phases instead of mixing them, so a
+phase transition appears as an explicit density jump at constant pressure. SRO's LS220
+has four; DD2 and SFHo have none.
+
 ## Example
 
 Check and repair a table, then audit the result end to end:
@@ -477,7 +565,10 @@ T=tables/LS220_234r_136t_50y_analmu_20091212_SVNr26.h5
 been measured on that is present under `tables/` — LS220, SRO, DD2, SFHo and APR-LDP — and
 records each one's source and baryon mass; `--test` adds the `eos_test` checks.
 
-`eos_test` also runs at `--level table` and `--level adapter`, and against a built-in
+`eos_test` also runs at `--level table` and `--level adapter`, on either representation
+(`--representation two-field|free-energy`, for `adapter` and `con2prim`), at `--level
+accuracy` (the half-resolution protocol, which measures both representations), and
+against a built-in
 synthetic table (`--synthetic`, `--synthetic-dirty`) when no real table is at hand;
 [`tables/README.md`](tables/README.md) says where to download the real ones, which are
 not committed.
@@ -505,8 +596,9 @@ int main() {
   // --- 2. Build the adapter: F(rho,T,Ye) -> U(rho*,s,Ye) -------------------
   const eeos::EntropyEOS eos = eeos::build_entropy_eos(table);
   const eeos::EntropyEOSView view = eos.view();         // POD, device-ready
-  const eeos::PolicyOptions pol =
-      eeos::default_policy(view, /*rho_atm=*/1e3 * eos.kappa());
+  const eeos::ProjectionOptions proj =                  // the valid range (level 1)
+      eeos::default_projection(view, /*rho_min=*/1e3 * eos.kappa());
+  const eeos::PolicyOptions pol;                        // the atmosphere (level 2)
 
   // --- 3. A valid primitive state ------------------------------------------
   const double ye = 0.4;
@@ -514,8 +606,8 @@ int main() {
   const eeos::SRange sr = view.srange(rho, ye);
   eeos::PrimState ps{rho, 0.5 * (sr.s_min + sr.s_max), ye, /*w=*/0.8};
 
-  if (eeos::check_prim_state(view, ps, pol))
-    eeos::project_prim_state(view, ps, pol);            // clamp into validity
+  unsigned pflags = 0;
+  ps = eeos::project_prim_state(view, ps, proj, pflags);  // clamp into validity (no-op here)
 
   const eeos::EOSPoint pt = view.evaluate(ps.rho, ps.s, ps.ye, /*u_guess=*/kNaN);
   std::printf("p = %.6e   T = %.4f MeV   cs2 = %.4f\n", pt.p, pt.T_F_MeV, pt.cs2);
@@ -535,9 +627,10 @@ int main() {
   std::printf("rho %.3e -> %.3e   s %.6f -> %.6f   w %.6f -> %.6f\n",
               ps.rho, rec.rho, ps.s, rec.s, ps.w, rec.w);
 
-  // --- 6. con2prim_safe: never fails ---------------------------------------
+  // --- 6. The never-fails path: projection, then the caller's physics -------
   const eeos::Con2PrimIn garbage{c.D, -1e30, c.D_Y, 1e30, 0.0, c.B2};
-  const eeos::Con2PrimSafeOut safe = eeos::con2prim_safe(view, garbage, opts, pol);
+  eeos::Con2PrimSafeOut safe = eeos::con2prim_safe(view, garbage, opts, proj);
+  safe = eeos::apply_policy(view, garbage, safe, proj, pol);   // or your own rules
   if (safe.policy_flags & eeos::flag_pol_any)
     std::printf("state repaired (flags 0x%x); adopt safe.cons as the new conserved state\n",
                 safe.policy_flags);
@@ -557,8 +650,16 @@ which prints
 ```
 p = 2.109562e+07   T = 1.4036 MeV   cs2 = 0.0035
 rho 9.999e+09 -> 9.999e+09   s 43.144749 -> 43.144749   w 0.800000 -> 0.800000
-state repaired (flags 0x1400); adopt safe.cons as the new conserved state
+state repaired (flags 0x28000); adopt safe.cons as the new conserved state
 ```
+
+The garbage state demands a negative energy and an enormous momentum; level 1 puts it on
+the entropy floor ($\tau$ raised, `flag_pol_s_floored`, bit 15) and on the rapidity cap
+($S$ lowered, `flag_pol_w_ceiled`, bit 17), and the reference level 2 leaves it there.
+
+To use the free-energy view instead, build it with `eeos::build_free_energy_eos(table)`
+and pass its `view()` wherever `view` appears above: every function is a template over
+the EOS type.
 
 Both usage modes are supported: either link `libentropy_eos.a` as above, with
 `make install PREFIX=…` to install the headers alongside it, or copy the `entropy_eos/`
@@ -575,15 +676,21 @@ every function is host/device-annotated. The same `evaluate()` / `prim2con()` /
 `con2prim()` / `con2prim_safe()` calls shown above run inside a GPU kernel; the design
 and its measured validation live in [`eos-device-interface.md`](eos-device-interface.md).
 
-Everything the device needs is one `EntropyEOSView` — two coefficient arrays plus
-scalars. Mirror it with **any** framework's allocator (Kokkos, RAJA, AMReX, raw runtime):
+Everything the device needs is one `EntropyEOSView` — four coefficient arrays (the two
+fitted fields and, since 2.0.0, the two halves of the temperature seed) plus scalars.
+Mirror it with **any** framework's allocator (Kokkos, RAJA, AMReX, raw runtime):
 
 ```c++
-double *sigma_d = my_device_upload(eos.sigma_coeffs());  // caller-owned device copies
-double *L_d     = my_device_upload(eos.L_coeffs());
-const eeos::EntropyEOSView dview = eos.view_with(sigma_d, L_d);
+double *sigma_d   = my_device_upload(eos.sigma_coeffs());  // caller-owned device copies
+double *L_d       = my_device_upload(eos.L_coeffs());
+double *seed_u_d  = my_device_upload(eos.seed_u_coeffs());
+double *seed_ab_d = my_device_upload(eos.seed_ab_coeffs());
+const eeos::EntropyEOSView dview = eos.view_with(sigma_d, L_d, seed_u_d, seed_ab_d);
 // pass dview BY VALUE into kernels; call core/ functions on it as on the host
 ```
+
+The free-energy view (`FreeEnergyEOS::view_with(phi, seed_u, seed_ab)`) and the
+composition (`CompositionTable::view_with(c)`) mirror the same way.
 
 or use the opt-in RAII mirrors in `entropy_eos/device/` (header-only, never required):
 
@@ -596,9 +703,15 @@ __global__ void solve(eeos::EntropyEOSView eos, const eeos::Con2PrimIn *in,
   if (i < n) out[i] = eeos::con2prim(eos, in[i], opts);
 }
 
-const eeos::CudaEntropyEOS mirror(eos);          // uploads the two arrays (~30 MB)
+const eeos::CudaEntropyEOS mirror(eos);          // uploads the four arrays (~30–70 MB)
 solve<<<grid, block>>>(mirror.view(), in_d, opts, out_d, n);
 ```
+
+`CudaFreeEnergyEOS` and `CudaComposition` (and their `Hip`/`Sycl` counterparts) do the
+same for the free-energy view and the composition. For cold starts, run
+`con2prim_start()` over all states, compact the few that are not `is_done()`, and run
+`con2prim_finish()` over those: the fallback that a few states need then no longer
+holds up whole warps.
 
 Build example (the `--expt-relaxed-constexpr` flag is required; **fast-math is
 forbidden** — `core/`'s NaN/finiteness probes are constant-folded to the wrong answer
@@ -617,11 +730,19 @@ not per-step use), with warm round trips at machine precision and the cold failu
 statistically identical to the CPU's. CUDA is the tested backend; the HIP mirror is a
 CI-enforced mechanical rename of the CUDA one and the SYCL backend adds no device code
 at all (header-inline `core/` needs no annotations under SYCL), but neither has run on
-vendor hardware yet — reports welcome.
+vendor hardware yet — reports welcome. These are the 1.0.0 (M4c) measurements. The
+2.0.0 device code (the seeded and confined solver, both views' mirrors, the composition
+kernel) passes the same gates on an H200, with warm `con2prim` at 882 M solves/s and
+`evaluate` at 1,056 M/s on repaired LS220 and cold `con2prim` 3.5–26× faster than in
+1.0.0 (`eos-device-interface.md` §9).
 
 ## Status and testing
 
-This is version **1.3.0**. The version is available to consumers as
+This is version **2.0.0**, the first major release since 1.0.0: it changes flag bits,
+the state-policy API and the device-mirroring signature, so 1.x callers need edits
+(listed in [`CODE.md`](CODE.md) under milestone M5c). Much of it is ported from
+EntropyEOS.jl, the Julia translation of this library, which had moved ahead of it. The
+version is available to consumers as
 `EEOS_VERSION_MAJOR/_MINOR/_PATCH`, as an encoded integer `EEOS_VERSION` for
 `#if EEOS_VERSION >= EEOS_VERSION_ENCODE(1, 1, 0)` feature guards, as
 `EEOS_VERSION_STRING`, and as `constexpr eeos::version*` values, all from
@@ -633,11 +754,15 @@ archive against the headers it is being compiled against, and every tool answers
 what it means for computed numbers, which are pinned by table provenance rather than by
 the release number — is written up in [`CODE.md`](CODE.md) under "Versioning".
 
-The table layer, the adapter, the solver with its invalid-state policies, and the
+The table layer, the adapter, the solver with its two-level state policy, and the
 device interface (M4: CUDA validated on an H200; HIP and SYCL provided,
-compile-untested until a first user report) are complete and measured; the deferred
-follow-ups — fixed-iteration solver variants, `float` evaluation, NQT logarithms — are
-listed with their seams in `eos-device-interface.md` §8. Correctness rests on three
+compile-untested until a first user report) are complete and measured. In 2.0.0 the
+free-energy view, the analytic EOSs, the composition and the β-equilibrium slice are
+complete and measured, on the host and (for the device code) on an H200; the repair's
+first-law refit is on by default; and a cross-check against EntropyEOS.jl 2.6.0 agrees to
+rounding (CODE.md, "Cross-check against EntropyEOS.jl"). The deferred device follow-ups — fixed-iteration solver
+variants, NQT logarithms — are listed with their seams in `eos-device-interface.md` §8;
+`float` evaluation is no longer planned. Correctness rests on three
 independent legs: unit tests against a manufactured analytic EOS with known closed-form
 answers, a deterministic "dirty" synthetic preset that reproduces the pathologies found
 in the real tables so the whole detect-repair-audit narrative runs in CI, and
@@ -668,6 +793,8 @@ with OpenMP, and skips the real-table half gracefully.
 - R. E. Barlow, D. J. Bartholomew, J. M. Bremner & H. D. Brunk, *Statistical Inference
   Under Order Restrictions* (Wiley, 1972) — the pool-adjacent-violators algorithm used by
   the isotonic repair stage.
+- M. F. O'Boyle, C. Markakis, N. Stergioulas & J. S. Read, *Phys. Rev. D* **102**, 083027
+  (2020) — the generalized piecewise polytrope behind `HybridEOS`.
 
 Entropy has usually appeared in these codes as an evolved *fallback* tracer: passively
 advected alongside the other variables, and unreliable precisely at shocks, where it is
