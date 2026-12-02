@@ -1097,14 +1097,18 @@ TEST_CASE("build_entropy_eos: trim_t_hi_rows leaves the hottest rows out of the 
 
     // A state at the table's own T_max lies inside the box only without a
     // trim; with one it is served by the u-high tail -- finite and flagged.
+    // Without a trim the probe sits 1e-6 below T_max: exactly at T_max it is
+    // on the box edge, and which side the solved u lands on is a matter of
+    // one ulp (x86-64 g++ lands it outside; CI, 2.0.0).
     const double rho = std::sqrt(std::pow(10.0, view.x_lo) * std::pow(10.0, view.x_hi));
     const double ye = 0.5 * (view.y_lo + view.y_hi);
-    const double s = eeos::synthetic_s(rho / adapter.kappa(), opts.temp_max_MeV, ye, opts);
+    const double T_probe = trim == 0 ? opts.temp_max_MeV * (1 - 1e-6) : opts.temp_max_MeV;
+    const double s = eeos::synthetic_s(rho / adapter.kappa(), T_probe, ye, opts);
     const EOSPoint pt = view.evaluate(rho, s, ye, nan_guess());
     CHECK(std::isfinite(pt.U));
     CHECK(std::isfinite(pt.cs2));
     CHECK(((pt.flags & eeos::flag_ext_s_high) != 0) == (trim > 0));
-    CHECK(pt.T_F_MeV == doctest::Approx(opts.temp_max_MeV).epsilon(trim == 0 ? 1e-6 : 0.05));
+    CHECK(pt.T_F_MeV == doctest::Approx(T_probe).epsilon(trim == 0 ? 1e-6 : 0.05));
   }
 
   BuildOptions too_many;
